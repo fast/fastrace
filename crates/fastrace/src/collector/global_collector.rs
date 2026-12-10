@@ -7,6 +7,8 @@ use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant as StdInstant;
 
 use fastant::Anchor;
 use fastant::Instant;
@@ -156,6 +158,9 @@ struct ActiveCollector {
     canceled: bool,
 }
 
+// A tombstone for a dropped collect whose start has not been seen yet is kept this long.
+const PENDING_DROP_TTL: Duration = Duration::from_secs(60);
+
 pub(crate) struct GlobalCollector {
     config: Config,
     reporter: Option<Box<dyn Reporter>>,
@@ -169,9 +174,29 @@ pub(crate) struct GlobalCollector {
     drop_collects: Vec<DropCollect>,
     submit_spans: Vec<SubmitSpans>,
     stale_spans: Vec<SpanCollection>,
+
+    // Ids whose `DropCollect` was processed before their `StartCollect`.
+    pending_drops: HashMap<usize, StdInstant>,
 }
 
 impl GlobalCollector {
+    fn new(reporter: Option<Box<dyn Reporter>>, config: Config) -> Self {
+        GlobalCollector {
+            config,
+            reporter,
+
+            active_collectors: HashMap::new(),
+
+            start_collects: vec![],
+            cancel_collects: vec![],
+            drop_collects: vec![],
+            submit_spans: vec![],
+            stale_spans: vec![],
+
+            pending_drops: HashMap::new(),
+        }
+    }
+
     fn start(reporter: impl Reporter, config: Config) {
         REPORTER_READY.store(true, Ordering::Relaxed);
 
@@ -181,18 +206,7 @@ impl GlobalCollector {
             collector.reporter = Some(Box::new(reporter));
             collector.config = config;
         } else {
-            *global_collector = Some(GlobalCollector {
-                config,
-                reporter: Some(Box::new(reporter)),
-
-                active_collectors: HashMap::new(),
-
-                start_collects: vec![],
-                cancel_collects: vec![],
-                drop_collects: vec![],
-                submit_spans: vec![],
-                stale_spans: vec![],
-            });
+            *global_collector = Some(GlobalCollector::new(Some(Box::new(reporter)), config));
 
             #[cfg(not(target_family = "wasm"))]
             {
@@ -229,6 +243,14 @@ impl GlobalCollector {
             CollectCommand::SubmitSpans(cmd) => self.submit_spans.push(cmd),
         });
 
+        self.process_commands();
+    }
+
+    fn process_commands(&mut self) {
+        self.process_commands_at(StdInstant::now());
+    }
+
+    fn process_commands_at(&mut self, now: StdInstant) {
         // If the reporter is not set, global collector only clears the channel and then dismiss
         // all messages.
         if self.reporter.is_none() {
@@ -240,6 +262,9 @@ impl GlobalCollector {
         }
 
         for StartCollect { collect_id } in self.start_collects.drain(..) {
+            if self.pending_drops.remove(&collect_id).is_some() {
+                continue;
+            }
             self.active_collectors
                 .insert(collect_id, ActiveCollector::default());
         }
@@ -280,17 +305,24 @@ impl GlobalCollector {
         let mut committed_records = Vec::new();
 
         for DropCollect { collect_id } in self.drop_collects.drain(..) {
-            if let Some(mut active_collector) = self.active_collectors.remove(&collect_id)
-                && !active_collector.canceled
-            {
-                postprocess_span_collection(
-                    &active_collector.span_collections,
-                    &anchor,
-                    &mut committed_records,
-                    &mut active_collector.danglings,
-                );
+            if let Some(mut active_collector) = self.active_collectors.remove(&collect_id) {
+                if !active_collector.canceled {
+                    postprocess_span_collection(
+                        &active_collector.span_collections,
+                        &anchor,
+                        &mut committed_records,
+                        &mut active_collector.danglings,
+                    );
+                }
+            } else {
+                // The matching `StartCollect` has not been drained yet (it was sent from
+                // another thread's queue); remember the drop so the late start is ignored.
+                self.pending_drops.insert(collect_id, now);
             }
         }
+
+        self.pending_drops
+            .retain(|_, seen| now.saturating_duration_since(*seen) < PENDING_DROP_TTL);
 
         self.stale_spans.sort_by_key(|spans| spans.trace_id);
 
@@ -503,5 +535,108 @@ fn mount_danglings(records: &mut [SpanRecord], danglings: &mut HashMap<SpanId, V
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::collector::TestReporter;
+
+    fn new_collector() -> (GlobalCollector, Arc<Mutex<Vec<SpanRecord>>>) {
+        let (reporter, spans) = TestReporter::new();
+        let collector = GlobalCollector::new(Some(Box::new(reporter)), Config::default());
+        (collector, spans)
+    }
+
+    fn submit(collect_id: usize) -> SubmitSpans {
+        let mut span = RawSpan::begin_with(SpanId(1), None, Instant::now(), "child", RawKind::Span);
+        span.end_with(Instant::now());
+        SubmitSpans {
+            spans: SpanSet::Span(span),
+            collect_token: CollectToken {
+                trace_id: TraceId(1),
+                parent_id: SpanId(0),
+                collect_id,
+                is_root: false,
+                is_sampled: true,
+            },
+        }
+    }
+
+    fn reported_names(spans: &Arc<Mutex<Vec<SpanRecord>>>) -> Vec<String> {
+        spans.lock().iter().map(|s| s.name.to_string()).collect()
+    }
+
+    #[test]
+    fn drop_before_start_across_passes_does_not_leak() {
+        let (mut collector, spans) = new_collector();
+
+        collector.drop_collects.push(DropCollect { collect_id: 7 });
+        collector.process_commands();
+
+        collector
+            .start_collects
+            .push(StartCollect { collect_id: 7 });
+        collector.submit_spans.push(submit(7));
+        collector.process_commands();
+
+        assert!(collector.active_collectors.is_empty());
+        assert_eq!(reported_names(&spans), vec!["child"]);
+    }
+
+    #[test]
+    fn start_before_drop_still_reports_in_one_pass() {
+        let (mut collector, spans) = new_collector();
+
+        collector
+            .start_collects
+            .push(StartCollect { collect_id: 8 });
+        collector.submit_spans.push(submit(8));
+        collector.drop_collects.push(DropCollect { collect_id: 8 });
+        collector.process_commands();
+
+        assert!(collector.active_collectors.is_empty());
+        assert_eq!(reported_names(&spans), vec!["child"]);
+    }
+
+    #[test]
+    fn start_then_drop_in_later_pass_still_reports() {
+        let (mut collector, spans) = new_collector();
+
+        collector
+            .start_collects
+            .push(StartCollect { collect_id: 9 });
+        collector.submit_spans.push(submit(9));
+        collector.process_commands();
+        assert!(reported_names(&spans).is_empty());
+
+        collector.drop_collects.push(DropCollect { collect_id: 9 });
+        collector.process_commands();
+
+        assert!(collector.active_collectors.is_empty());
+        assert_eq!(reported_names(&spans), vec!["child"]);
+    }
+
+    #[test]
+    fn unmatched_drop_tombstone_expires() {
+        let (mut collector, _spans) = new_collector();
+
+        collector.drop_collects.push(DropCollect { collect_id: 10 });
+        let now = StdInstant::now();
+        collector.process_commands_at(now);
+        assert_eq!(collector.pending_drops.len(), 1);
+
+        collector.process_commands_at(now + PENDING_DROP_TTL + Duration::from_secs(1));
+        assert!(collector.pending_drops.is_empty());
+
+        // Residual behavior: a start arriving after the tombstone expired is not matched.
+        collector
+            .start_collects
+            .push(StartCollect { collect_id: 10 });
+        collector.process_commands();
+        assert!(collector.active_collectors.contains_key(&10));
     }
 }
