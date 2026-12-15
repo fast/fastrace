@@ -17,9 +17,12 @@ use fastrace::collector::Config;
 use fastrace::collector::ConsoleReporter;
 use fastrace::collector::SpanContext;
 use fastrace::local::LocalSpan;
-use logforth::append;
-use logforth::diagnostic;
-use logforth::layout;
+use logforth::append::Stderr;
+use logforth::append::WithContext;
+use logforth::append::fastrace::FastraceEvent;
+use logforth::context::fastrace::FastraceContext;
+use logforth::layout::text::TextLayout;
+use logforth::starter_log::LogStarterExt;
 
 #[logcall::logcall("debug")]
 #[fastrace::trace]
@@ -33,13 +36,13 @@ fn main() {
     // Set up a custom logger.
     //
     // Logforth (https://docs.rs/logforth/) is easy to start and integrated with Fastrace.
-    logforth::starter_log::builder()
-        .dispatch(|d| {
-            d.diagnostic(diagnostic::FastraceDiagnostic::default())
-                .append(append::Stderr::default().with_layout(layout::TextLayout::default()))
-        })
-        .dispatch(|d| d.append(append::FastraceEvent::default()))
-        .apply();
+    logforth::builder()
+        .append(
+            WithContext::new(Stderr::new().layout(TextLayout::new()))
+                .context(FastraceContext::new()),
+        )
+        .append(FastraceEvent::new())
+        .install();
 
     do_main();
 
