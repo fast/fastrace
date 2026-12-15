@@ -17,9 +17,11 @@ use fastrace::collector::Config;
 use fastrace::collector::ConsoleReporter;
 use fastrace::collector::SpanContext;
 use fastrace::local::LocalSpan;
-use logforth::append;
-use logforth::context;
-use logforth::layout;
+use logforth::append::Stderr;
+use logforth::append::WithContext;
+use logforth::append::fastrace::FastraceEvent;
+use logforth::context::fastrace::FastraceContext;
+use logforth::layout::text::TextLayout;
 use logforth::starter_log::LogStarterExt;
 
 #[logcall::logcall("debug")]
@@ -36,10 +38,10 @@ fn main() {
     // Logforth (https://docs.rs/logforth/) is easy to start and integrated with Fastrace.
     logforth::builder()
         .append(
-            append::WithContext::new(append::Stderr::new().layout(layout::text::TextLayout::new()))
-                .context(context::fastrace::FastraceContext::new()),
+            WithContext::new(Stderr::new().layout(TextLayout::new()))
+                .context(FastraceContext::new()),
         )
-        .append(append::fastrace::FastraceEvent::new())
+        .append(FastraceEvent::new())
         .install();
 
     do_main();
