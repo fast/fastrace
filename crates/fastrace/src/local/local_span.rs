@@ -139,6 +139,31 @@ impl LocalSpan {
         self
     }
 
+    /// Copy selected fields from the current [`Baggage`](crate::Baggage) onto this local span.
+    ///
+    /// The `baggage` feature uses the same selection rules as
+    /// [`Span::with_baggage_properties`](crate::Span::with_baggage_properties).
+    /// A local parent alone does not install a baggage scope.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fastrace::Baggage;
+    /// use fastrace::prelude::*;
+    ///
+    /// let root = Span::root("request", SpanContext::random());
+    /// let _parent = root.set_local_parent();
+    /// Baggage::from([("region", "west")]).scope(|| {
+    ///     let _local =
+    ///         LocalSpan::enter_with_local_parent("lookup").with_baggage_properties(&["region"]);
+    /// });
+    /// ```
+    #[cfg(feature = "baggage")]
+    #[inline]
+    pub fn with_baggage_properties(self, keys: &[&'static str]) -> Self {
+        self.with_properties(|| crate::span::baggage_properties(keys))
+    }
+
     /// Add a single property to the current local parent.
     ///
     /// A property is an arbitrary key-value pair associated with a span.

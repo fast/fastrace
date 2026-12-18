@@ -396,6 +396,8 @@ mod span;
 #[doc(hidden)]
 pub mod util;
 
+#[cfg(feature = "baggage")]
+pub use baggage::Baggage;
 /// An attribute macro designed to eliminate boilerplate code.
 ///
 /// This macro automatically creates a span for the annotated function. The span name defaults

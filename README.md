@@ -113,6 +113,26 @@ Fastrace provides integrations with popular libraries to handle context propagat
 - [fastrace-tower](https://crates.io/crates/fastrace-tower): Trace [`tower`](https://crates.io/crates/tower) client and server requests
 - [fastrace-tracing](https://crates.io/crates/fastrace-tracing): Compatibility layer for [`tracing`](https://crates.io/crates/tracing)
 
+### Request baggage
+
+Enable the `baggage` feature to select fields from [`Baggage`](https://docs.rs/baggage/0.0.1/baggage/struct.Baggage.html) on individual spans. The application still chooses whether to record traces with `enable`.
+
+```rust
+use fastrace::Baggage;
+use fastrace::prelude::*;
+
+let request = Baggage::from([("request_id", "007"), ("route", "west")]);
+request.scope(|| {
+    let root = Span::root("request", SpanContext::random())
+        .with_baggage_properties(&["request_id"]);
+    let _parent = root.set_local_parent();
+    let _lookup = LocalSpan::enter_with_local_parent("lookup")
+        .with_baggage_properties(&["route"]);
+});
+```
+
+Each call reads the current values once. Validate remote fields before recording them. Span parentage, sampling and baggage propagation are independent. To carry both into a spawned task, wrap it with `Baggage::current().scope_async(work.in_span(span))` before spawning. The [example](examples/baggage/main.rs) shows how to choose different fields for the request and the worker.
+
 ## Projects using fastrace
 
 Feel free to open a PR and add your projects here:

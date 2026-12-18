@@ -24,6 +24,17 @@ use crate::local::local_span_stack::LocalSpanStack;
 use crate::local::raw_span::RawKind;
 use crate::local::raw_span::RawSpan;
 
+#[cfg(feature = "baggage")]
+pub(crate) fn baggage_properties(
+    keys: &[&'static str],
+) -> impl Iterator<Item = (&'static str, String)> {
+    let baggage = crate::Baggage::current();
+    keys.iter().copied().filter_map(move |key| {
+        let value = baggage.get(key)?;
+        Some((key, value.to_owned()))
+    })
+}
+
 /// A thread-safe span.
 #[must_use]
 #[derive(Default)]
@@ -301,6 +312,35 @@ impl Span {
         #[cfg(feature = "enable")]
         if let Some(inner) = self.inner.as_mut() {
             inner.add_properties(properties);
+        }
+        self
+    }
+
+    /// Copy selected fields from the current [`Baggage`](crate::Baggage) onto this span.
+    ///
+    /// With the `baggage` feature, a recording span reads the keys once, in the given order.
+    /// Missing keys and member metadata are skipped. Validate incoming values before recording
+    /// them. Child spans decide which fields to record independently.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use fastrace::Baggage;
+    /// use fastrace::prelude::*;
+    ///
+    /// let request = Baggage::from([("request_id", "007"), ("route", "west")]);
+    /// let root = request.scope(|| {
+    ///     Span::root("request", SpanContext::random()).with_baggage_properties(&["request_id"])
+    /// });
+    /// ```
+    #[cfg(feature = "baggage")]
+    #[inline]
+    pub fn with_baggage_properties(mut self, keys: &[&'static str]) -> Self {
+        #[cfg(feature = "enable")]
+        if let Some(inner) = self.inner.as_mut()
+            && inner.collect_token.is_sampled
+        {
+            inner.add_properties(|| baggage_properties(keys));
         }
         self
     }
