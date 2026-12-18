@@ -18,6 +18,7 @@ fastrace-macro = { version = "0.7.19", path = "crates/fastrace-macro" }
 fastrace-opentelemetry = { path = "crates/fastrace-opentelemetry" }
 
 # crates.io dependencies
+baggage = { version = "0.0.1" }
 fastant = { version = "0.1.11" }
 futures = { version = "0.3.32" }
 futures-core = { version = "0.3.32" }

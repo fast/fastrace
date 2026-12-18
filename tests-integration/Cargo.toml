@@ -12,7 +12,7 @@ release = false
 [dev-dependencies]
 async-trait = { workspace = true }
 crossbeam = { workspace = true }
-fastrace = { workspace = true, features = ["enable"] }
+fastrace = { workspace = true, features = ["baggage", "enable"] }
 futures-timer = { workspace = true }
 insta = { workspace = true }
 pollster = { workspace = true }

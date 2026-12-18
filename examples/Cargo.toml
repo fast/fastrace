@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "baggage",
   "console-reporter",
   "fastrace-disabled",
   "log-integration",

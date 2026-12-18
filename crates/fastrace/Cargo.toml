@@ -13,10 +13,15 @@ readme.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
+baggage = ["dep:baggage"]
 enable = ["fastrace-macro/enable"]
 
 [dependencies]
+baggage = { workspace = true, optional = true }
 fastant = { workspace = true }
 fastrace-macro = { workspace = true }
 parking_lot = { workspace = true }
