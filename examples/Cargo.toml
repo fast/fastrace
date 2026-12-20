@@ -20,7 +20,7 @@ fastrace = { path = "../crates/fastrace" }
 fastrace-opentelemetry = { path = "../crates/fastrace-opentelemetry" }
 log = { version = "0.4.32" }
 logcall = { version = "0.2.0" }
-logforth = { version = "0.33.0", features = [
+logforth = { version = "0.34.0", features = [
   "append-fastrace",
   "context-fastrace",
   "starter-log",
