@@ -4,6 +4,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### New Features
+
+* Added the optional `baggage` feature with `Span::with_baggage_properties` and `LocalSpan::with_baggage_properties` to record selected request fields.
+
 ## v0.7.19
 
 * Upgrade `syn` to 3.
