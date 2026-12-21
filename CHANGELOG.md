@@ -4,6 +4,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Bug Fixes
+
+* Fixed a memory leak (and lost spans) in the global collector when a root span's drop was processed before its start, e.g. when a span is created and dropped on different threads.
+
 ## v0.7.19
 
 * Upgrade `syn` to 3.
