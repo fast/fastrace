@@ -41,15 +41,7 @@ impl<T> CommandBus<T> {
     }
 
     pub fn drain(&self, mut f: impl FnMut(T)) {
-        self.rxs.lock().retain_mut(|rx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(Some(msg)) => f(msg),
-                    Ok(None) => return true,
-                    Err(_) => return false,
-                }
-            }
-        });
+        self.rxs.lock().retain_mut(|rx| rx.drain(&mut f));
     }
 
     pub fn wait_timeout(&self, timeout: Duration) {
@@ -63,12 +55,13 @@ pub(crate) struct CommandSender<T> {
 }
 
 impl<T> CommandSender<T> {
-    pub fn send(&mut self, value: T) {
-        self.tx.send(value);
+    pub fn send(&mut self, value: T) -> bool {
+        let sent = self.tx.try_send(value);
         #[cfg(not(target_family = "wasm"))]
         if self.tx.is_under_pressure() {
             self.notify.notify();
         }
+        sent
     }
 }
 
@@ -123,5 +116,27 @@ impl NotifySender {
     fn notify(&self) {
         #[cfg(not(target_family = "wasm"))]
         self.notify_tx.try_send(()).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandBus;
+
+    #[test]
+    fn drain_defers_new_commands_and_keeps_the_last_send_before_disconnect() {
+        let bus = CommandBus::new();
+        let mut sender = bus.sender(2);
+        assert!(sender.send(1));
+
+        bus.drain(|value| {
+            assert_eq!(value, 1);
+            assert!(sender.send(2));
+        });
+        drop(sender);
+
+        let mut seen = Vec::new();
+        bus.drain(|value| seen.push(value));
+        assert_eq!(seen, [2]);
     }
 }

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -36,7 +37,17 @@ static GLOBAL_COLLECTOR: Mutex<Option<GlobalCollector>> = Mutex::new(None);
 static REPORTER_READY: AtomicBool = AtomicBool::new(false);
 static COMMAND_BUS: LazyLock<CommandBus<CollectCommand>> = LazyLock::new(CommandBus::new);
 
-pub const NOT_SAMPLED_COLLECT_ID: usize = usize::MAX;
+// Only roots with an accepted start can need cleanup. Keep their IDs, never span payloads,
+// outside the rings when full. A root can be canceled repeatedly but dropped only once.
+#[derive(Default)]
+struct PendingCleanup {
+    cancels: HashSet<usize>,
+    drops: Vec<DropCollect>,
+}
+
+static PENDING_CLEANUP: LazyLock<Mutex<PendingCleanup>> = LazyLock::new(Mutex::default);
+
+pub const NO_COLLECT_ID: usize = usize::MAX;
 
 thread_local! {
     static COMMAND_SENDER: UnsafeCell<CommandSender<CollectCommand>> = {
@@ -46,14 +57,14 @@ thread_local! {
     };
 }
 
-fn send_command(cmd: CollectCommand) {
+fn send_command(cmd: CollectCommand) -> bool {
     if !reporter_ready() {
-        return;
+        return false;
     }
 
     COMMAND_SENDER
         .try_with(|sender| unsafe { (*sender.get()).send(cmd) })
-        .ok();
+        .unwrap_or(false)
 }
 
 fn reporter_ready() -> bool {
@@ -109,6 +120,10 @@ pub fn flush() {
 /// A trait defining the behavior of a reporter. A reporter is responsible for
 /// handling span records, typically by sending them to a remote service for
 /// further processing and analysis.
+///
+/// The collector calls [`Reporter::report`] synchronously. If a producer's command queue
+/// fills up, fastrace skips new roots and may drop spans from existing traces. This does
+/// not change the sampled flag propagated to other services.
 pub trait Reporter: Send + 'static {
     /// Reports a batch of spans to a remote service.
     fn report(&mut self, spans: Vec<SpanRecord>);
@@ -121,24 +136,41 @@ pub(crate) struct GlobalCollect;
 impl GlobalCollect {
     pub fn start_collect(&self) -> usize {
         let collect_id = NEXT_COLLECT_ID.fetch_add(1, Ordering::Relaxed);
-        send_command(CollectCommand::StartCollect(StartCollect { collect_id }));
-        collect_id
+        if collect_id != NO_COLLECT_ID
+            && send_command(CollectCommand::StartCollect(StartCollect { collect_id }))
+        {
+            collect_id
+        } else {
+            // Preserve the sampled flag for propagation, but suppress all local submissions
+            // for this root, even if they arrive on another thread with a free queue.
+            NO_COLLECT_ID
+        }
     }
 
     pub fn cancel_collect(&self, collect_id: usize) {
-        send_command(CollectCommand::CancelCollect(CancelCollect { collect_id }));
+        if !send_command(CollectCommand::CancelCollect(CancelCollect { collect_id })) {
+            PENDING_CLEANUP.lock().cancels.insert(collect_id);
+        }
     }
 
     pub fn drop_collect(&self, collect_id: usize) {
-        send_command(CollectCommand::DropCollect(DropCollect { collect_id }));
+        if !send_command(CollectCommand::DropCollect(DropCollect { collect_id })) {
+            let mut cleanup = PENDING_CLEANUP.lock();
+            cleanup.drops.push(DropCollect { collect_id });
+        }
     }
 
     pub fn submit_spans(&self, spans: SpanSet, collect_token: CollectToken) {
-        if collect_token.is_sampled {
-            send_command(CollectCommand::SubmitSpans(SubmitSpans {
-                spans,
-                collect_token,
-            }));
+        if !collect_token.is_sampled || collect_token.collect_id == NO_COLLECT_ID {
+            return;
+        }
+        let sent = send_command(CollectCommand::SubmitSpans(SubmitSpans {
+            spans,
+            collect_token,
+        }));
+        if !sent && collect_token.is_root {
+            // Discard buffered children if their root record could not be queued.
+            self.cancel_collect(collect_token.collect_id);
         }
     }
 }
@@ -221,6 +253,14 @@ impl GlobalCollector {
         debug_assert!(self.drop_collects.is_empty());
         debug_assert!(self.submit_spans.is_empty());
         debug_assert!(self.stale_spans.is_empty());
+
+        // Take overflow first. A drop that arrives after draining its start queue must
+        // wait for the next pass, otherwise it could overtake a newly queued start.
+        let cleanup = std::mem::take(&mut *PENDING_CLEANUP.lock());
+        for collect_id in cleanup.cancels {
+            self.cancel_collects.push(CancelCollect { collect_id });
+        }
+        self.drop_collects.extend(cleanup.drops);
 
         COMMAND_BUS.drain(|cmd| match cmd {
             CollectCommand::StartCollect(cmd) => self.start_collects.push(cmd),
