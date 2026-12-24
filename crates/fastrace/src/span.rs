@@ -15,7 +15,7 @@ use crate::collector::GlobalCollect;
 use crate::collector::SpanContext;
 use crate::collector::SpanId;
 use crate::collector::SpanSet;
-use crate::collector::global_collector::NOT_SAMPLED_COLLECT_ID;
+use crate::collector::global_collector::NO_COLLECT_ID;
 use crate::local::LocalCollector;
 use crate::local::LocalSpans;
 use crate::local::local_collector::LocalSpansInner;
@@ -35,7 +35,7 @@ pub struct Span {
 pub(crate) struct SpanInner {
     pub(crate) raw_span: RawSpan,
     collect_token: CollectToken,
-    // If the span is not a root span, this field will be `None`.
+    // Only an admitted root needs to send cancel and drop commands.
     collect_id: Option<usize>,
     collect: GlobalCollect,
 }
@@ -88,7 +88,7 @@ impl Span {
             let collect_id = if parent.sampled {
                 current_collect().start_collect()
             } else {
-                NOT_SAMPLED_COLLECT_ID
+                NO_COLLECT_ID
             };
 
             let token = CollectToken {
@@ -99,7 +99,8 @@ impl Span {
                 is_sampled: parent.sampled,
             };
 
-            Self::new(token, name, Some(collect_id))
+            let root_id = (collect_id != NO_COLLECT_ID).then_some(collect_id);
+            Self::new(token, name, root_id)
         }
     }
 

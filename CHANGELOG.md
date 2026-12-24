@@ -4,6 +4,10 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Bug Fixes
+
+* Bound the per-thread command backlog when a reporter stalls. Full queues can drop new roots and span records.
+
 ## v0.7.19
 
 * Upgrade `syn` to 3.
