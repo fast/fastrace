@@ -104,18 +104,30 @@ fn shared_local_batch_respects_each_roots_limit() {
 fn open_roots_do_not_reserve_queue_capacity() {
     let (reporter, spans) = TestReporter::new();
     fastrace::set_reporter(reporter, Config::default());
-    let open: Vec<_> = (0..12_000)
-        .map(|_| Span::root("open", SpanContext::random()))
-        .collect();
-    drop(Span::root("short", SpanContext::random()));
+    let mut open = Vec::new();
+    for _ in 0..40_000 {
+        let root = Span::root("open", SpanContext::random());
+        drop(Span::enter_with_parent("handshake", &root));
+        open.push(root);
+    }
+    let short = Span::root("short", SpanContext::random());
+    short.add_event(Event::new("event"));
+    drop(Span::enter_with_parent("child", &short));
+    drop(short);
     fastrace::flush();
     for root in open {
         root.cancel();
     }
     fastrace::flush();
     let spans = spans.lock();
-    assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0].name, "short");
+    assert_eq!(spans.len(), 2);
+    let short = spans.iter().find(|s| s.name == "short").unwrap();
+    assert_eq!(short.events[0].name, "event");
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.name == "child" && s.parent_id == short.span_id)
+    );
 }
 
 struct Gate {
@@ -403,6 +415,26 @@ fn root_and_late_child_keep_items_in_the_same_flush() {
 
 #[test]
 #[serial]
+fn span_survives_unwinding() {
+    let (reporter, spans) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default());
+    let root = Span::root("root", SpanContext::random());
+    let result = std::panic::catch_unwind(|| {
+        let _child = Span::enter_with_parent("child", &root);
+        panic!("interrupted");
+    });
+    assert!(result.is_err());
+    root.add_event(Event::new("recovered"));
+    std::panic::catch_unwind(move || drop(root)).unwrap();
+    fastrace::flush();
+    let spans = spans.lock();
+    assert_eq!(spans.len(), 2);
+    let root = spans.iter().find(|s| s.name == "root").unwrap();
+    assert_eq!(root.events[0].name, "recovered");
+}
+
+#[test]
+#[serial]
 fn replacing_a_panicking_reporter_recovers_flush() {
     struct Fail;
     impl Reporter for Fail {
@@ -437,17 +469,18 @@ fn local_batches_use_remaining_budget() {
             .report_interval(Duration::from_secs(60)),
     );
     fastrace::flush();
+    const BLOCK_SIZE: usize = 16;
     let collector = LocalCollector::start();
-    for _ in 0..1024 {
+    for _ in 0..10_240 {
         drop(LocalSpan::enter_with_local_parent("held"));
     }
     let batch = collector.collect();
     let held = Span::root("held", SpanContext::random());
-    for _ in 0..128 {
+    for _ in 0..BLOCK_SIZE {
         held.push_child_spans(batch.clone());
     }
     let collector = LocalCollector::start();
-    for _ in 0..17 {
+    for _ in 0..(2 * BLOCK_SIZE + 1) {
         drop(LocalSpan::enter_with_local_parent("shared"));
     }
     let shared = collector.collect();
@@ -458,15 +491,21 @@ fn local_batches_use_remaining_budget() {
     drop(Span::enter_with_parent("first", &root));
     {
         let _guard = root.set_local_parent();
-        for _ in 0..9 {
+        for _ in 0..=BLOCK_SIZE {
             drop(LocalSpan::enter_with_local_parent("local"));
         }
     }
     drop(root);
     fastrace::flush();
     let mut records = spans.lock();
-    assert_eq!(records.iter().filter(|s| s.name == "shared").count(), 16);
-    assert_eq!(records.iter().filter(|s| s.name == "local").count(), 7);
+    assert_eq!(
+        records.iter().filter(|s| s.name == "shared").count(),
+        2 * BLOCK_SIZE
+    );
+    assert_eq!(
+        records.iter().filter(|s| s.name == "local").count(),
+        BLOCK_SIZE - 1
+    );
     records.clear();
     drop(records);
     held.cancel();
@@ -474,5 +513,5 @@ fn local_batches_use_remaining_budget() {
     root.push_child_spans(shared);
     drop(root);
     fastrace::flush();
-    assert_eq!(spans.lock().len(), 18);
+    assert_eq!(spans.lock().len(), 2 * BLOCK_SIZE + 2);
 }

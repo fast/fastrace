@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -7,6 +8,7 @@ use asyncband::mpsc::BoundedSender;
 use asyncband::mpsc::Permit;
 use parking_lot::Mutex;
 
+use crate::collector::DEFAULT_CAPACITY;
 use crate::collector::SpanId;
 use crate::collector::SpanSet;
 use crate::collector::TraceId;
@@ -16,12 +18,9 @@ use crate::local::local_collector::LocalSpansInner;
 use crate::local::raw_span::RawSpan;
 
 pub const SHARDS: usize = 8;
-pub const CAPACITY: usize = 10240 / SHARDS;
-const MAX_EXTRA: usize = 131072;
-const MAX_BUFFERS: usize = 32768;
-static BUFFERS: AtomicUsize = AtomicUsize::new(0);
-static EXTRA_CHILDREN: AtomicUsize = AtomicUsize::new(0);
-const INCLUDED: usize = 8;
+pub const SHARD_CAPACITY: usize = DEFAULT_CAPACITY / SHARDS;
+const BLOCK_SIZE: usize = 16;
+static AVAILABLE_BLOCKS: AtomicUsize = AtomicUsize::new(DEFAULT_CAPACITY);
 
 thread_local! {
     static LAST_BATCH_SIZE: Cell<usize> = const { Cell::new(0) };
@@ -54,7 +53,7 @@ impl Shard {
             self.queued.fetch_sub(1, Ordering::Relaxed);
             return;
         }
-        if pending == CAPACITY / 2 {
+        if pending == SHARD_CAPACITY / 2 {
             let _ = PIPELINE.get().unwrap().signal.try_send(Signal::Wake);
         }
     }
@@ -81,38 +80,28 @@ impl Children {
         }
     }
 
-    fn excess(n: usize) -> usize {
-        n.saturating_sub(INCLUDED).next_multiple_of(INCLUDED)
+    fn shared_blocks(count: usize) -> usize {
+        count.div_ceil(BLOCK_SIZE).saturating_sub(1)
     }
 
     #[inline]
     fn charge(&mut self, n: usize) -> usize {
         let before = self.count;
         let next = before + n;
-        self.count = if next > before.next_multiple_of(INCLUDED) {
-            self.reserve(next)
-        } else {
+        let reserved = Self::shared_blocks(before);
+        let needed = Self::shared_blocks(next) - reserved;
+        self.count = if needed == 0 {
             next
+        } else {
+            #[allow(deprecated)]
+            let available = AVAILABLE_BLOCKS
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
+                    (free > 0).then_some(free.saturating_sub(needed))
+                })
+                .unwrap_or(0);
+            next.min((1 + reserved + available) * BLOCK_SIZE)
         };
         self.count - before
-    }
-
-    fn reserve(&self, next: usize) -> usize {
-        if self.count == 0 && BUFFERS.fetch_add(1, Ordering::Relaxed) >= MAX_BUFFERS {
-            BUFFERS.fetch_sub(1, Ordering::Relaxed);
-            return 0;
-        }
-        let reserved = Self::excess(self.count);
-        let additional = Self::excess(next) - reserved;
-        if additional == 0 {
-            return next;
-        }
-        let used = EXTRA_CHILDREN
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used < MAX_EXTRA).then_some((used + additional).min(MAX_EXTRA))
-            })
-            .unwrap_or(MAX_EXTRA);
-        next.min(INCLUDED + reserved + (MAX_EXTRA - used))
     }
 
     fn take(&mut self, spans: SpanSet, limit: usize) -> Option<SpanSet> {
@@ -144,11 +133,9 @@ impl Children {
 
 impl Drop for Children {
     fn drop(&mut self) {
-        if self.count > 0 {
-            BUFFERS.fetch_sub(1, Ordering::Relaxed);
-        }
-        if self.count > INCLUDED {
-            EXTRA_CHILDREN.fetch_sub(Self::excess(self.count), Ordering::Relaxed);
+        let blocks = Self::shared_blocks(self.count);
+        if blocks > 0 {
+            AVAILABLE_BLOCKS.fetch_add(blocks, Ordering::Relaxed);
         }
     }
 }
@@ -158,7 +145,7 @@ pub struct Trace {
     trace_id: TraceId,
     shard: &'static Shard,
     limit: usize,
-    state: Mutex<State>,
+    state: AssertUnwindSafe<Mutex<State>>,
 }
 
 enum State {
@@ -174,13 +161,13 @@ impl Trace {
         let start = ((id.0 >> 32) ^ (id.0 >> 6)) as usize % SHARDS;
         for offset in 0..SHARDS {
             let shard = &pipeline.shards[(start + offset) % SHARDS];
-            if shard.queued.load(Ordering::Relaxed) < CAPACITY {
+            if shard.queued.load(Ordering::Relaxed) < SHARD_CAPACITY {
                 return Some(Arc::new(Self {
                     trace_id,
                     collect_id: id.0 as usize,
                     shard,
                     limit,
-                    state: Mutex::new(State::Open(Children::new())),
+                    state: AssertUnwindSafe(Mutex::new(State::Open(Children::new()))),
                 }));
             }
         }
@@ -197,7 +184,9 @@ impl Trace {
         if let State::Open(children) = &mut *state {
             let children = std::mem::replace(children, Children::new());
             *state = State::Finished(self.limit - children.count);
-            let _ = LAST_BATCH_SIZE.try_with(|last| last.set(children.entries.len().min(INCLUDED)));
+            const MAX_PREALLOC: usize = 8;
+            let size = children.entries.len().min(MAX_PREALLOC);
+            let _ = LAST_BATCH_SIZE.try_with(|last| last.set(size));
             let Some((shard, slot)) = self.shard.reserve() else {
                 return;
             };
@@ -221,8 +210,8 @@ impl Trace {
             State::Open(children) => {
                 if children.count < self.limit && children.charge(1) != 0 {
                     if children.entries.capacity() == 0 {
-                        let size = LAST_BATCH_SIZE.try_with(Cell::get).unwrap_or_default();
-                        children.entries.reserve(size.min(self.limit));
+                        let size = LAST_BATCH_SIZE.try_with(Cell::take).unwrap_or_default();
+                        children.entries.reserve_exact(size.clamp(1, self.limit));
                     }
                     children.entries.push((SpanSet::Span(span), parent_id));
                 }

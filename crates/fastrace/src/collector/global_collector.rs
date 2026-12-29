@@ -20,7 +20,7 @@ use crate::collector::SpanRecord;
 use crate::collector::SpanSet;
 use crate::collector::TraceId;
 use crate::collector::trace::Batch;
-use crate::collector::trace::CAPACITY;
+use crate::collector::trace::SHARD_CAPACITY;
 use crate::collector::trace::SHARDS;
 use crate::collector::trace::Shard;
 use crate::local::local_collector::LocalSpansInner;
@@ -106,7 +106,7 @@ impl GlobalCollector {
         let (signal, notifications) = mpsc::sync_channel(1);
         let mut receivers = Vec::with_capacity(SHARDS);
         let shards = std::array::from_fn(|_| {
-            let (sender, receiver) = asyncband::mpsc::bounded(CAPACITY);
+            let (sender, receiver) = asyncband::mpsc::bounded(SHARD_CAPACITY);
             receivers.push(receiver);
             Shard {
                 sender,
@@ -157,7 +157,7 @@ impl GlobalCollector {
         let pipeline = PIPELINE.get().unwrap();
         for (shard, receiver) in pipeline.shards.iter().zip(&mut self.receivers) {
             let before = self.pending.len();
-            let available = shard.queued.load(Ordering::Relaxed).min(CAPACITY);
+            let available = shard.queued.load(Ordering::Relaxed).min(SHARD_CAPACITY);
             for _ in 0..available {
                 let Ok(batch) = receiver.try_recv() else {
                     break;

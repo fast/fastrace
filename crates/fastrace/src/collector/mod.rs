@@ -26,6 +26,8 @@ pub use test_reporter::TestReporter;
 use crate::local::local_collector::LocalSpansInner;
 use crate::local::raw_span::RawSpan;
 
+pub(crate) const DEFAULT_CAPACITY: usize = 10_240;
+
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum SpanSet {
@@ -124,7 +126,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             report_interval: Duration::from_secs(1),
-            max_spans_per_trace: Some(10240),
+            max_spans_per_trace: Some(DEFAULT_CAPACITY),
         }
     }
 }

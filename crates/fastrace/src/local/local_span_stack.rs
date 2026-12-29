@@ -6,13 +6,13 @@ use std::rc::Rc;
 
 use crate::Event;
 use crate::collector::CollectToken;
+use crate::collector::DEFAULT_CAPACITY;
 use crate::collector::SpanContext;
 use crate::local::local_span_line::CollectedSpans;
 use crate::local::local_span_line::LocalSpanHandle;
 use crate::local::local_span_line::SpanLine;
 
 const DEFAULT_SPAN_STACK_SIZE: usize = 4096;
-const DEFAULT_SPAN_QUEUE_SIZE: usize = 10240;
 
 thread_local! {
     pub static LOCAL_SPAN_STACK: Rc<RefCell<LocalSpanStack>> = Rc::new(RefCell::new(LocalSpanStack::with_capacity(DEFAULT_SPAN_STACK_SIZE)));
@@ -83,7 +83,7 @@ impl LocalSpanStack {
         let epoch = self.next_span_line_epoch;
         self.next_span_line_epoch = self.next_span_line_epoch.wrapping_add(1);
 
-        let span_line = SpanLine::new(DEFAULT_SPAN_QUEUE_SIZE, epoch, collect_token);
+        let span_line = SpanLine::new(DEFAULT_CAPACITY, epoch, collect_token);
         self.span_lines.push(span_line);
         Some(SpanLineHandle {
             span_line_epoch: epoch,
