@@ -1,18 +1,17 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::borrow::Cow;
-use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::sync::LazyLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
+use asyncband::mpsc::BoundedReceiver;
 use fastant::Anchor;
 use fastant::Instant;
 use parking_lot::Mutex;
 
-use crate::collector::CollectToken;
 use crate::collector::Config;
 use crate::collector::EventRecord;
 use crate::collector::SpanContext;
@@ -20,44 +19,27 @@ use crate::collector::SpanId;
 use crate::collector::SpanRecord;
 use crate::collector::SpanSet;
 use crate::collector::TraceId;
-use crate::collector::command::CancelCollect;
-use crate::collector::command::CollectCommand;
-use crate::collector::command::DropCollect;
-use crate::collector::command::StartCollect;
-use crate::collector::command::SubmitSpans;
+use crate::collector::trace::Batch;
+use crate::collector::trace::CAPACITY;
+use crate::collector::trace::SHARDS;
+use crate::collector::trace::Shard;
 use crate::local::local_collector::LocalSpansInner;
 use crate::local::raw_span::RawKind;
 use crate::local::raw_span::RawSpan;
-use crate::util::command_bus::CommandBus;
-use crate::util::command_bus::CommandSender;
+use crate::util::Properties;
 
-static NEXT_COLLECT_ID: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_COLLECTOR: Mutex<Option<GlobalCollector>> = Mutex::new(None);
-static REPORTER_READY: AtomicBool = AtomicBool::new(false);
-static COMMAND_BUS: LazyLock<CommandBus<CollectCommand>> = LazyLock::new(CommandBus::new);
+pub static PIPELINE: OnceLock<Pipeline> = OnceLock::new();
 
-pub const NOT_SAMPLED_COLLECT_ID: usize = usize::MAX;
-
-thread_local! {
-    static COMMAND_SENDER: UnsafeCell<CommandSender<CollectCommand>> = {
-        const CHANNEL_SIZE: usize = 10240;
-        let tx = COMMAND_BUS.sender(CHANNEL_SIZE);
-        UnsafeCell::new(tx)
-    };
+pub enum Signal {
+    Wake,
+    Flush(mpsc::SyncSender<std::thread::Result<()>>),
 }
 
-fn send_command(cmd: CollectCommand) {
-    if !reporter_ready() {
-        return;
-    }
-
-    COMMAND_SENDER
-        .try_with(|sender| unsafe { (*sender.get()).send(cmd) })
-        .ok();
-}
-
-fn reporter_ready() -> bool {
-    REPORTER_READY.load(Ordering::Relaxed)
+pub struct Pipeline {
+    pub signal: mpsc::SyncSender<Signal>,
+    pub shards: [Shard; SHARDS],
+    pub limit: AtomicUsize,
 }
 
 /// Sets the reporter and its configuration for the current application.
@@ -79,29 +61,17 @@ pub fn set_reporter(reporter: impl Reporter, config: Config) {
 
 /// Flushes all pending span records to the reporter immediately.
 pub fn flush() {
-    #[cfg(feature = "enable")]
-    {
-        #[cfg(target_family = "wasm")]
-        {
-            if let Some(collector) = GLOBAL_COLLECTOR.lock().as_mut() {
-                collector.handle_commands();
-            }
-        }
-
-        #[cfg(not(target_family = "wasm"))]
-        {
-            // Spawns a new thread to ensure the reporter operates outside the tokio runtime to
-            // prevent panic.
-            std::thread::Builder::new()
-                .name("fastrace-flush".to_string())
-                .spawn(move || {
-                    if let Some(collector) = GLOBAL_COLLECTOR.lock().as_mut() {
-                        collector.handle_commands();
-                    }
-                })
-                .unwrap()
-                .join()
-                .unwrap();
+    #[cfg(all(feature = "enable", target_family = "wasm"))]
+    if let Some(collector) = GLOBAL_COLLECTOR.lock().as_mut() {
+        let spans = collector.collect();
+        collector.reporter.report(spans);
+    }
+    #[cfg(all(feature = "enable", not(target_family = "wasm")))]
+    if let Some(pipeline) = PIPELINE.get() {
+        let (done, wait) = mpsc::sync_channel(0);
+        pipeline.signal.send(Signal::Flush(done)).unwrap();
+        if let Err(panic) = wait.recv().unwrap() {
+            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -114,394 +84,256 @@ pub trait Reporter: Send + 'static {
     fn report(&mut self, spans: Vec<SpanRecord>);
 }
 
-#[derive(Default, Clone)]
-pub(crate) struct GlobalCollect;
-
-#[cfg_attr(test, mockall::automock)]
-impl GlobalCollect {
-    pub fn start_collect(&self) -> usize {
-        let collect_id = NEXT_COLLECT_ID.fetch_add(1, Ordering::Relaxed);
-        send_command(CollectCommand::StartCollect(StartCollect { collect_id }));
-        collect_id
-    }
-
-    pub fn cancel_collect(&self, collect_id: usize) {
-        send_command(CollectCommand::CancelCollect(CancelCollect { collect_id }));
-    }
-
-    pub fn drop_collect(&self, collect_id: usize) {
-        send_command(CollectCommand::DropCollect(DropCollect { collect_id }));
-    }
-
-    pub fn submit_spans(&self, spans: SpanSet, collect_token: CollectToken) {
-        if collect_token.is_sampled {
-            send_command(CollectCommand::SubmitSpans(SubmitSpans {
-                spans,
-                collect_token,
-            }));
-        }
-    }
-}
-
-struct SpanCollection {
-    spans: SpanSet,
-    trace_id: TraceId,
-    parent_id: SpanId,
-}
-
-#[derive(Default)]
-struct ActiveCollector {
-    span_collections: Vec<SpanCollection>,
-    danglings: HashMap<SpanId, Vec<DanglingItem>>,
-    canceled: bool,
-}
-
-pub(crate) struct GlobalCollector {
+struct GlobalCollector {
     config: Config,
-    reporter: Option<Box<dyn Reporter>>,
-
-    active_collectors: HashMap<usize, ActiveCollector>,
-
-    // Vectors to be reused by collection loops. They must be empty outside
-    // the `handle_commands` loop.
-    start_collects: Vec<StartCollect>,
-    cancel_collects: Vec<CancelCollect>,
-    drop_collects: Vec<DropCollect>,
-    submit_spans: Vec<SubmitSpans>,
-    stale_spans: Vec<SpanCollection>,
+    reporter: Box<dyn Reporter>,
+    receivers: Vec<BoundedReceiver<Batch>>,
+    pending: Vec<Batch>,
 }
 
 impl GlobalCollector {
     fn start(reporter: impl Reporter, config: Config) {
-        REPORTER_READY.store(true, Ordering::Relaxed);
-
-        let mut global_collector = GLOBAL_COLLECTOR.lock();
-
-        if let Some(collector) = global_collector.as_mut() {
-            collector.reporter = Some(Box::new(reporter));
+        let mut global = GLOBAL_COLLECTOR.lock();
+        let limit = config.max_spans_per_trace.unwrap_or(usize::MAX);
+        if let Some(collector) = global.as_mut() {
+            collector.reporter = Box::new(reporter);
             collector.config = config;
-        } else {
-            *global_collector = Some(GlobalCollector {
-                config,
-                reporter: Some(Box::new(reporter)),
-
-                active_collectors: HashMap::new(),
-
-                start_collects: vec![],
-                cancel_collects: vec![],
-                drop_collects: vec![],
-                submit_spans: vec![],
-                stale_spans: vec![],
-            });
-
-            #[cfg(not(target_family = "wasm"))]
-            {
-                std::thread::Builder::new()
-                    .name("fastrace-global-collector".to_string())
-                    .spawn(move || {
-                        loop {
-                            let report_interval = {
-                                let mut collector = GLOBAL_COLLECTOR.lock();
-                                let collector = collector.as_mut().unwrap();
-                                collector.handle_commands();
-                                collector.config.report_interval
-                            };
-
-                            COMMAND_BUS.wait_timeout(report_interval);
-                        }
-                    })
-                    .unwrap();
-            }
-        }
-    }
-
-    fn handle_commands(&mut self) {
-        debug_assert!(self.start_collects.is_empty());
-        debug_assert!(self.cancel_collects.is_empty());
-        debug_assert!(self.drop_collects.is_empty());
-        debug_assert!(self.submit_spans.is_empty());
-        debug_assert!(self.stale_spans.is_empty());
-
-        COMMAND_BUS.drain(|cmd| match cmd {
-            CollectCommand::StartCollect(cmd) => self.start_collects.push(cmd),
-            CollectCommand::CancelCollect(cmd) => self.cancel_collects.push(cmd),
-            CollectCommand::DropCollect(cmd) => self.drop_collects.push(cmd),
-            CollectCommand::SubmitSpans(cmd) => self.submit_spans.push(cmd),
-        });
-
-        // If the reporter is not set, global collector only clears the channel and then dismiss
-        // all messages.
-        if self.reporter.is_none() {
-            self.start_collects.clear();
-            self.cancel_collects.clear();
-            self.drop_collects.clear();
-            self.submit_spans.clear();
+            let pipeline = PIPELINE.get().unwrap();
+            pipeline.limit.store(limit, Ordering::Relaxed);
+            let _ = pipeline.signal.try_send(Signal::Wake);
             return;
         }
-
-        for StartCollect { collect_id } in self.start_collects.drain(..) {
-            self.active_collectors
-                .insert(collect_id, ActiveCollector::default());
-        }
-
-        for CancelCollect { collect_id } in self.cancel_collects.drain(..) {
-            if let Some(active_collector) = self.active_collectors.get_mut(&collect_id) {
-                active_collector.span_collections.clear();
-                active_collector.danglings.clear();
-                active_collector.canceled = true;
+        let (signal, notifications) = mpsc::sync_channel(1);
+        let mut receivers = Vec::with_capacity(SHARDS);
+        let shards = std::array::from_fn(|_| {
+            let (sender, receiver) = asyncband::mpsc::bounded(CAPACITY);
+            receivers.push(receiver);
+            Shard {
+                sender,
+                queued: AtomicUsize::new(0),
             }
-        }
+        });
+        *global = Some(Self {
+            config,
+            reporter: Box::new(reporter),
+            receivers,
+            pending: Vec::new(),
+        });
+        assert!(
+            PIPELINE
+                .set(Pipeline {
+                    signal,
+                    shards,
+                    limit: AtomicUsize::new(limit),
+                })
+                .is_ok()
+        );
 
-        for SubmitSpans {
-            spans,
-            collect_token,
-        } in self.submit_spans.drain(..)
-        {
-            if let Some(active_collector) =
-                self.active_collectors.get_mut(&collect_token.collect_id)
-            {
-                if !active_collector.canceled {
-                    active_collector.span_collections.push(SpanCollection {
-                        spans,
-                        trace_id: collect_token.trace_id,
-                        parent_id: collect_token.parent_id,
-                    });
+        #[cfg(not(target_family = "wasm"))]
+        std::thread::Builder::new()
+            .name("fastrace-global-collector".to_string())
+            .spawn(move || {
+                let mut interval = config.report_interval;
+                loop {
+                    let signal = notifications.recv_timeout(interval);
+                    let result = {
+                        let mut global = GLOBAL_COLLECTOR.lock();
+                        let collector = global.as_mut().unwrap();
+                        let spans = collector.collect();
+                        interval = collector.config.report_interval;
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            collector.reporter.report(spans)
+                        }))
+                    };
+                    if let Ok(Signal::Flush(done)) = signal {
+                        let _ = done.send(result);
+                    }
                 }
-            } else {
-                self.stale_spans.push(SpanCollection {
-                    spans,
-                    trace_id: collect_token.trace_id,
-                    parent_id: collect_token.parent_id,
-                });
+            })
+            .unwrap();
+    }
+
+    fn collect(&mut self) -> Vec<SpanRecord> {
+        let pipeline = PIPELINE.get().unwrap();
+        for (shard, receiver) in pipeline.shards.iter().zip(&mut self.receivers) {
+            let before = self.pending.len();
+            let available = shard.queued.load(Ordering::Relaxed).min(CAPACITY);
+            for _ in 0..available {
+                let Ok(batch) = receiver.try_recv() else {
+                    break;
+                };
+                self.pending.push(batch);
+            }
+            let received = self.pending.len() - before;
+            if received != 0 {
+                shard.queued.fetch_sub(received, Ordering::Relaxed);
             }
         }
 
-        let anchor = Anchor::new();
-        let mut committed_records = Vec::new();
-
-        for DropCollect { collect_id } in self.drop_collects.drain(..) {
-            if let Some(mut active_collector) = self.active_collectors.remove(&collect_id)
-                && !active_collector.canceled
-            {
-                postprocess_span_collection(
-                    &active_collector.span_collections,
-                    &anchor,
-                    &mut committed_records,
-                    &mut active_collector.danglings,
-                );
+        let size = self
+            .pending
+            .iter()
+            .map(|b| b.children.count + usize::from(b.is_root))
+            .sum();
+        let mut records = Records::new(size);
+        let mut late = Vec::new();
+        for mut batch in self.pending.drain(..) {
+            if !batch.is_root {
+                late.push(batch);
+                continue;
             }
+            let start = records.spans.len();
+            for (spans, parent) in batch.children.entries.drain(..) {
+                records.append(spans, batch.trace_id, parent);
+            }
+            records.append(batch.spans, batch.trace_id, batch.parent_id);
+            records.mount(start);
         }
-
-        self.stale_spans.sort_by_key(|spans| spans.trace_id);
-
-        for spans in self.stale_spans.chunk_by(|a, b| a.trace_id == b.trace_id) {
-            postprocess_span_collection(
-                spans,
-                &anchor,
-                &mut committed_records,
-                &mut HashMap::new(),
-            );
+        for batch in late {
+            let start = records.spans.len();
+            records.append(batch.spans, batch.trace_id, batch.parent_id);
+            records.mount(start);
         }
-
-        self.stale_spans.clear();
-
-        self.reporter.as_mut().unwrap().report(committed_records);
+        records.mount(0);
+        records.spans
     }
 }
 
 impl LocalSpansInner {
     pub fn to_span_records(&self, parent: SpanContext) -> Vec<SpanRecord> {
-        let anchor: Anchor = Anchor::new();
-        let mut danglings = HashMap::new();
-        let mut records = Vec::new();
-        amend_local_span(
-            self,
+        let mut records = Records::new(self.spans.len());
+        records.append_local(
+            self.spans.iter().cloned(),
+            self.end_time,
             parent.trace_id,
             parent.span_id,
-            &mut records,
-            &mut danglings,
-            &anchor,
         );
-        mount_danglings(&mut records, &mut danglings);
-        records
+        records.mount(0);
+        records.spans
     }
 }
 
-enum DanglingItem {
-    Event(EventRecord),
-    Properties(Vec<(Cow<'static, str>, Cow<'static, str>)>),
-    Links(Vec<SpanContext>),
+#[derive(Default)]
+struct Extras {
+    properties: Properties,
+    events: Vec<EventRecord>,
+    links: Vec<SpanContext>,
 }
 
-fn postprocess_span_collection<'a>(
-    span_collections: impl IntoIterator<Item = &'a SpanCollection>,
-    anchor: &Anchor,
-    committed_records: &mut Vec<SpanRecord>,
-    danglings: &mut HashMap<SpanId, Vec<DanglingItem>>,
-) {
-    let committed_len = committed_records.len();
+struct Records {
+    anchor: Anchor,
+    spans: Vec<SpanRecord>,
+    extras: HashMap<(TraceId, SpanId), Extras>,
+}
 
-    for span_collection in span_collections {
-        match &span_collection.spans {
-            SpanSet::Span(raw_span) => amend_span(
-                raw_span,
-                span_collection.trace_id,
-                span_collection.parent_id,
-                committed_records,
-                danglings,
-                anchor,
-            ),
-            SpanSet::LocalSpansInner(local_spans) => amend_local_span(
-                local_spans,
-                span_collection.trace_id,
-                span_collection.parent_id,
-                committed_records,
-                danglings,
-                anchor,
-            ),
-            SpanSet::SharedLocalSpans(local_spans) => amend_local_span(
-                local_spans,
-                span_collection.trace_id,
-                span_collection.parent_id,
-                committed_records,
-                danglings,
-                anchor,
-            ),
+impl Records {
+    fn new(capacity: usize) -> Self {
+        Self {
+            anchor: Anchor::new(),
+            spans: Vec::with_capacity(capacity),
+            extras: HashMap::new(),
         }
     }
 
-    mount_danglings(&mut committed_records[committed_len..], danglings);
-}
+    fn append(&mut self, spans: SpanSet, trace_id: TraceId, parent_id: SpanId) {
+        match spans {
+            SpanSet::Span(span) => self.push(span, trace_id, parent_id),
+            SpanSet::LocalSpansInner(local) => {
+                self.append_local(local.spans, local.end_time, trace_id, parent_id);
+            }
+            SpanSet::SharedLocalSpans(local) => match Arc::try_unwrap(local) {
+                Ok(local) => self.append_local(local.spans, local.end_time, trace_id, parent_id),
+                Err(local) => self.append_local(
+                    local.spans.iter().cloned(),
+                    local.end_time,
+                    trace_id,
+                    parent_id,
+                ),
+            },
+        }
+    }
 
-fn amend_local_span(
-    local_spans: &LocalSpansInner,
-    trace_id: TraceId,
-    parent_id: SpanId,
-    spans: &mut Vec<SpanRecord>,
-    dangling: &mut HashMap<SpanId, Vec<DanglingItem>>,
-    anchor: &Anchor,
-) {
-    for span in local_spans.spans.iter() {
-        let parent_id = span.parent_id.unwrap_or(parent_id);
+    fn append_local(
+        &mut self,
+        spans: impl IntoIterator<Item = RawSpan>,
+        end_time: Instant,
+        trace_id: TraceId,
+        parent_id: SpanId,
+    ) {
+        for mut span in spans {
+            let parent = span.parent_id.unwrap_or(parent_id);
+            if span.end_instant == Instant::ZERO {
+                span.end_instant = end_time;
+            }
+            self.push(span, trace_id, parent);
+        }
+    }
+
+    fn push(&mut self, span: RawSpan, trace_id: TraceId, parent_id: SpanId) {
         match span.raw_kind {
             RawKind::Span => {
-                let begin_time_unix_ns = span.begin_instant.as_unix_nanos(anchor);
-                let end_time_unix_ns = if span.end_instant == Instant::ZERO {
-                    local_spans.end_time.as_unix_nanos(anchor)
-                } else {
-                    span.end_instant.as_unix_nanos(anchor)
-                };
-                spans.push(SpanRecord {
+                let begin_time_unix_ns = span.begin_instant.as_unix_nanos(&self.anchor);
+                let end_time_unix_ns = span.end_instant.as_unix_nanos(&self.anchor);
+                self.spans.push(SpanRecord {
                     trace_id,
                     span_id: span.id,
                     parent_id,
                     begin_time_unix_ns,
                     duration_ns: end_time_unix_ns.saturating_sub(begin_time_unix_ns),
-                    name: span.name.clone(),
-                    properties: span.properties.clone(),
-                    events: vec![],
-                    links: span.links.clone(),
+                    name: span.name,
+                    properties: span.properties,
+                    events: Vec::new(),
+                    links: span.links,
                 });
             }
             RawKind::Event => {
-                let begin_time_unix_ns = span.begin_instant.as_unix_nanos(anchor);
-                let event = EventRecord {
-                    name: span.name.clone(),
-                    timestamp_unix_ns: begin_time_unix_ns,
-                    properties: span.properties.clone(),
-                };
-                dangling
-                    .entry(parent_id)
+                self.extras
+                    .entry((trace_id, parent_id))
                     .or_default()
-                    .push(DanglingItem::Event(event));
+                    .events
+                    .push(EventRecord {
+                        name: span.name,
+                        timestamp_unix_ns: span.begin_instant.as_unix_nanos(&self.anchor),
+                        properties: span.properties,
+                    });
             }
             RawKind::Properties => {
-                dangling
-                    .entry(parent_id)
-                    .or_default()
-                    .push(DanglingItem::Properties(span.properties.clone()));
+                merge(
+                    &mut self
+                        .extras
+                        .entry((trace_id, parent_id))
+                        .or_default()
+                        .properties,
+                    span.properties,
+                );
             }
             RawKind::Link => {
-                dangling
-                    .entry(parent_id)
-                    .or_default()
-                    .push(DanglingItem::Links(span.links.clone()));
+                merge(
+                    &mut self.extras.entry((trace_id, parent_id)).or_default().links,
+                    span.links,
+                );
+            }
+        }
+    }
+
+    fn mount(&mut self, start: usize) {
+        for record in &mut self.spans[start..] {
+            if self.extras.is_empty() {
+                break;
+            }
+            if let Some(extra) = self.extras.remove(&(record.trace_id, record.span_id)) {
+                merge(&mut record.events, extra.events);
+                merge(&mut record.properties, extra.properties);
+                merge(&mut record.links, extra.links);
             }
         }
     }
 }
 
-fn amend_span(
-    span: &RawSpan,
-    trace_id: TraceId,
-    parent_id: SpanId,
-    spans: &mut Vec<SpanRecord>,
-    dangling: &mut HashMap<SpanId, Vec<DanglingItem>>,
-    anchor: &Anchor,
-) {
-    match span.raw_kind {
-        RawKind::Span => {
-            let begin_time_unix_ns = span.begin_instant.as_unix_nanos(anchor);
-            let end_time_unix_ns = span.end_instant.as_unix_nanos(anchor);
-            spans.push(SpanRecord {
-                trace_id,
-                span_id: span.id,
-                parent_id,
-                begin_time_unix_ns,
-                duration_ns: end_time_unix_ns.saturating_sub(begin_time_unix_ns),
-                name: span.name.clone(),
-                properties: span.properties.clone(),
-                events: vec![],
-                links: span.links.clone(),
-            });
-        }
-        RawKind::Event => {
-            let begin_time_unix_ns = span.begin_instant.as_unix_nanos(anchor);
-            let event = EventRecord {
-                name: span.name.clone(),
-                timestamp_unix_ns: begin_time_unix_ns,
-                properties: span.properties.clone(),
-            };
-            dangling
-                .entry(parent_id)
-                .or_default()
-                .push(DanglingItem::Event(event));
-        }
-        RawKind::Properties => {
-            dangling
-                .entry(parent_id)
-                .or_default()
-                .push(DanglingItem::Properties(span.properties.clone()));
-        }
-        RawKind::Link => {
-            dangling
-                .entry(parent_id)
-                .or_default()
-                .push(DanglingItem::Links(span.links.clone()));
-        }
-    }
-}
-
-fn mount_danglings(records: &mut [SpanRecord], danglings: &mut HashMap<SpanId, Vec<DanglingItem>>) {
-    for record in records.iter_mut() {
-        if danglings.is_empty() {
-            return;
-        }
-
-        if let Some(danglings) = danglings.remove(&record.span_id) {
-            for dangling in danglings {
-                match dangling {
-                    DanglingItem::Event(event) => {
-                        record.events.push(event);
-                    }
-                    DanglingItem::Properties(properties) => {
-                        record.properties.extend(properties);
-                    }
-                    DanglingItem::Links(links) => {
-                        record.links.extend(links);
-                    }
-                }
-            }
-        }
+fn merge<T>(target: &mut Vec<T>, items: Vec<T>) {
+    if target.is_empty() {
+        *target = items;
+    } else {
+        target.extend(items);
     }
 }

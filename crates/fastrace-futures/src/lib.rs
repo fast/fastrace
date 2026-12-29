@@ -175,18 +175,14 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.project();
 
-        let _guard = this.span.as_ref().map(|s| s.set_local_parent());
-        let res = this.inner.poll_next(cx);
-
-        match res {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                // finished
-                this.span.take();
-                Poll::Ready(None)
-            }
-            Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
+        let res = {
+            let _guard = this.span.as_ref().map(|s| s.set_local_parent());
+            this.inner.poll_next(cx)
+        };
+        if matches!(res, Poll::Ready(None)) {
+            this.span.take();
         }
+        res
     }
 }
 
@@ -217,17 +213,14 @@ where
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.project();
 
-        let _guard = this.span.as_ref().map(|s| s.set_local_parent());
-        let res = this.inner.poll_close(cx);
-
-        match res {
-            r @ Poll::Pending => r,
-            other => {
-                // closed
-                this.span.take();
-                other
-            }
+        let res = {
+            let _guard = this.span.as_ref().map(|s| s.set_local_parent());
+            this.inner.poll_close(cx)
+        };
+        if res.is_ready() {
+            this.span.take();
         }
+        res
     }
 }
 
@@ -260,6 +253,59 @@ mod tests {
     use futures::stream;
 
     use crate::StreamExt as _;
+
+    #[tokio::test]
+    async fn in_span_keeps_final_poll_items() {
+        use fastrace::collector::Config;
+        use fastrace::collector::TestReporter;
+        use futures::SinkExt as _;
+
+        use crate::SinkExt as _;
+
+        let (reporter, spans) = TestReporter::new();
+        fastrace::set_reporter(reporter, Config::default());
+        let link = SpanContext::random();
+        async {
+            LocalSpan::add_event(Event::new("pending"));
+            tokio::task::yield_now().await;
+            LocalSpan::add_event(Event::new("ready"));
+            LocalSpan::add_property(|| ("key", "value"));
+            LocalSpan::add_link(link);
+            drop(LocalSpan::enter_with_local_parent("child"));
+        }
+        .in_span(Span::root("future", SpanContext::random()))
+        .await;
+
+        let mut stream = stream::poll_fn(|_| {
+            LocalSpan::add_event(Event::new("end"));
+            std::task::Poll::Ready(None::<()>)
+        })
+        .in_span(Span::root("stream", SpanContext::random()));
+        assert_eq!(stream.next().await, None);
+
+        let sink = futures::sink::unfold((), |(), ()| async {
+            LocalSpan::add_event(Event::new("close"));
+            Ok::<_, ()>(())
+        })
+        .in_span(Span::root("sink", SpanContext::random()));
+        tokio::pin!(sink);
+        sink.feed(()).await.unwrap();
+        sink.close().await.unwrap();
+        fastrace::flush();
+
+        let spans = spans.lock();
+        assert_eq!(spans.len(), 4);
+        let get = |name: &str| spans.iter().find(|s| s.name == name).unwrap();
+        let future = get("future");
+        assert_eq!(get("child").parent_id, future.span_id);
+        assert_eq!(future.links, [link]);
+        assert_eq!(future.properties, [("key".into(), "value".into())]);
+        assert_eq!(future.events.len(), 2);
+        assert_eq!(future.events[0].name, "pending");
+        assert_eq!(future.events[1].name, "ready");
+        assert_eq!(get("stream").events[0].name, "end");
+        assert_eq!(get("sink").events[0].name, "close");
+    }
 
     #[tokio::test]
     async fn test_enter_on_poll_creates_spans() {

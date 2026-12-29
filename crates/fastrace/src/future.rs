@@ -120,16 +120,14 @@ impl<T: std::future::Future> std::future::Future for InSpan<T> {
     fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
 
-        let _guard = this.span.as_ref().map(|s| s.set_local_parent());
-        let res = this.inner.poll(cx);
-
-        match res {
-            r @ Poll::Pending => r,
-            other => {
-                this.span.take();
-                other
-            }
+        let res = {
+            let _guard = this.span.as_ref().map(|s| s.set_local_parent());
+            this.inner.poll(cx)
+        };
+        if res.is_ready() {
+            this.span.take();
         }
+        res
     }
 }
 

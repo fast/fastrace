@@ -290,7 +290,7 @@ mod tests {
             is_root: false,
             is_sampled: true,
         };
-        let collector = LocalCollector::new(Some(token), stack.clone());
+        let collector = LocalCollector::new(Some(token), None, stack.clone());
 
         {
             let _g = LocalSpan::enter_with_stack("span1", stack.clone());
@@ -300,7 +300,7 @@ mod tests {
             }
         }
 
-        let (spans, collect_token) = collector.collect_spans_and_token();
+        let (spans, collect_token, _) = collector.collect_spans_and_token();
         assert_eq!(collect_token.unwrap(), token);
         assert_eq!(
             tree_str_from_raw_spans(spans.spans),
@@ -328,7 +328,7 @@ span1 []
             is_root: false,
             is_sampled: true,
         };
-        let collector = LocalCollector::new(Some(token), stack.clone());
+        let collector = LocalCollector::new(Some(token), None, stack.clone());
 
         {
             let span1 = LocalSpan::enter_with_stack("span1", stack.clone());

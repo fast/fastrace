@@ -7,9 +7,9 @@ use std::rc::Rc;
 use crate::Event;
 use crate::collector::CollectToken;
 use crate::collector::SpanContext;
+use crate::local::local_span_line::CollectedSpans;
 use crate::local::local_span_line::LocalSpanHandle;
 use crate::local::local_span_line::SpanLine;
-use crate::util::RawSpans;
 
 const DEFAULT_SPAN_STACK_SIZE: usize = 4096;
 const DEFAULT_SPAN_QUEUE_SIZE: usize = 10240;
@@ -93,7 +93,7 @@ impl LocalSpanStack {
     pub fn unregister_and_collect(
         &mut self,
         span_line_handle: SpanLineHandle,
-    ) -> Option<(RawSpans, Option<CollectToken>)> {
+    ) -> Option<CollectedSpans> {
         debug_assert_eq!(
             self.current_span_line().unwrap().span_line_epoch(),
             span_line_handle.span_line_epoch,
@@ -210,7 +210,7 @@ mod tests {
                 span_stack.exit_span(span3);
             }
 
-            let (spans, collect_token) = span_stack.unregister_and_collect(span_line2).unwrap();
+            let (spans, collect_token, _) = span_stack.unregister_and_collect(span_line2).unwrap();
             assert_eq!(collect_token.unwrap(), token2);
             assert_eq!(
                 tree_str_from_raw_spans(spans),
@@ -221,7 +221,7 @@ span3 []
             );
         }
 
-        let (spans, collect_token) = span_stack.unregister_and_collect(span_line1).unwrap();
+        let (spans, collect_token, _) = span_stack.unregister_and_collect(span_line1).unwrap();
         assert_eq!(collect_token.unwrap(), token1);
         assert_eq!(
             tree_str_from_raw_spans(spans),

@@ -4,21 +4,17 @@
 
 #![cfg_attr(test, allow(dead_code))]
 
-pub(crate) mod command;
 mod console_reporter;
 pub(crate) mod global_collector;
 pub(crate) mod id;
 mod test_reporter;
+pub(crate) mod trace;
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use console_reporter::ConsoleReporter;
-#[cfg(not(test))]
-pub(crate) use global_collector::GlobalCollect;
-#[cfg(test)]
-pub(crate) use global_collector::MockGlobalCollect;
 pub use global_collector::Reporter;
 pub use id::SpanContext;
 pub use id::SpanId;
@@ -29,9 +25,6 @@ pub use test_reporter::TestReporter;
 
 use crate::local::local_collector::LocalSpansInner;
 use crate::local::raw_span::RawSpan;
-
-#[cfg(test)]
-pub(crate) type GlobalCollect = Arc<MockGlobalCollect>;
 
 #[doc(hidden)]
 #[derive(Debug)]
@@ -79,6 +72,7 @@ pub struct CollectToken {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct Config {
     pub(crate) report_interval: Duration,
+    pub(crate) max_spans_per_trace: Option<usize>,
 }
 
 impl Config {
@@ -98,7 +92,10 @@ impl Config {
     /// fastrace::set_reporter(fastrace::collector::ConsoleReporter, config);
     /// ```
     pub fn report_interval(self, report_interval: Duration) -> Self {
-        Self { report_interval }
+        Self {
+            report_interval,
+            ..self
+        }
     }
 
     /// Configures whether to hold spans before the root span finishes.
@@ -109,9 +106,11 @@ impl Config {
 
     /// Sets a soft limit for the total number of spans and events in a trace, typically
     /// used to prevent out-of-memory issues.
-    #[deprecated(since = "0.7.10", note = "This method is now a no-op.")]
-    pub fn max_spans_per_trace(self, _max_spans_per_trace: Option<usize>) -> Self {
-        self
+    pub fn max_spans_per_trace(self, max_spans_per_trace: Option<usize>) -> Self {
+        Self {
+            max_spans_per_trace,
+            ..self
+        }
     }
 
     /// Configures whether to report spans before the root span finishes.
@@ -125,6 +124,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             report_interval: Duration::from_secs(1),
+            max_spans_per_trace: Some(10240),
         }
     }
 }

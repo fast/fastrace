@@ -1,15 +1,20 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::Event;
 use crate::collector::CollectToken;
 use crate::collector::SpanContext;
+use crate::collector::trace::Trace;
 use crate::local::span_queue::SpanHandle;
 use crate::local::span_queue::SpanQueue;
 use crate::util::RawSpans;
 
+pub type CollectedSpans = (RawSpans, Option<CollectToken>, Option<Arc<Trace>>);
+
 pub struct SpanLine {
+    pub trace: Option<Arc<Trace>>,
     span_queue: SpanQueue,
     epoch: usize,
     collect_token: Option<CollectToken>,
@@ -29,6 +34,7 @@ impl SpanLine {
 
         Self {
             span_queue: SpanQueue::with_capacity(capacity),
+            trace: None,
             epoch: span_line_epoch,
             collect_token,
             is_sampled,
@@ -136,9 +142,9 @@ impl SpanLine {
     }
 
     #[inline]
-    pub fn collect(self, span_line_epoch: usize) -> Option<(RawSpans, Option<CollectToken>)> {
+    pub fn collect(self, span_line_epoch: usize) -> Option<CollectedSpans> {
         (self.epoch == span_line_epoch)
-            .then(move || (self.span_queue.take_queue(), self.collect_token))
+            .then(move || (self.span_queue.take_queue(), self.collect_token, self.trace))
     }
 }
 
@@ -170,7 +176,7 @@ mod tests {
             }
             span_line.finish_span(span1);
         }
-        let (spans, collect_token) = span_line.collect(1).unwrap();
+        let (spans, collect_token, _) = span_line.collect(1).unwrap();
         assert!(collect_token.is_none());
         assert_eq!(
             tree_str_from_raw_spans(spans),
@@ -213,7 +219,7 @@ span1 []
         let current_token = span_line.current_collect_token().unwrap();
         assert_eq!(current_token, token);
 
-        let (spans, collect_token) = span_line.collect(1).unwrap();
+        let (spans, collect_token, _) = span_line.collect(1).unwrap();
         assert_eq!(collect_token.unwrap(), token);
         assert_eq!(
             tree_str_from_raw_spans(spans),
@@ -264,12 +270,12 @@ span []
         // the span failed to finish
         assert_eq!(token_before_finish, token_after_finish);
 
-        let (spans, collect_token) = span_line1.collect(1).unwrap();
+        let (spans, collect_token, _) = span_line1.collect(1).unwrap();
         let collect_token = collect_token.unwrap();
         assert_eq!(collect_token, item);
         assert_eq!(spans.len(), 1);
 
-        let (spans, collect_token) = span_line2.collect(2).unwrap();
+        let (spans, collect_token, _) = span_line2.collect(2).unwrap();
         assert!(collect_token.is_none());
         assert!(spans.is_empty());
     }

@@ -214,14 +214,7 @@ impl SpanContext {
 
         #[cfg(feature = "enable")]
         {
-            let inner = span.inner.as_ref()?;
-            let collect_token = inner.issue_collect_token();
-
-            Some(Self {
-                trace_id: collect_token.trace_id,
-                span_id: collect_token.parent_id,
-                sampled: collect_token.is_sampled,
-            })
+            Some(span.inner.as_ref()?.context())
         }
     }
 

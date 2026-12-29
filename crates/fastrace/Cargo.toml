@@ -17,18 +17,18 @@ rust-version.workspace = true
 enable = ["fastrace-macro/enable"]
 
 [dependencies]
+asyncband = { workspace = true }
 fastant = { workspace = true }
 fastrace-macro = { workspace = true }
 parking_lot = { workspace = true }
 pin-project = { workspace = true }
 rand = { workspace = true }
-rtrb = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]
+serial_test = { workspace = true }
 crossbeam = { workspace = true }
 fastrace = { path = ".", features = ["enable"] }
 futures-timer = { workspace = true }
-mockall = { workspace = true }
 pollster = { workspace = true }
 tokio = { workspace = true }
