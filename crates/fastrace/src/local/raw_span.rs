@@ -11,6 +11,7 @@ use crate::util::Properties;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RawKind {
     Span,
+    Parent,
     Event,
     Properties,
     Link,

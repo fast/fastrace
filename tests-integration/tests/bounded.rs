@@ -47,9 +47,20 @@ fn cross_thread_completion_and_cancel() {
 
 #[test]
 #[serial]
+#[allow(deprecated)]
+fn legacy_limit_remains_a_noop() {
+    let (reporter, spans) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default().max_spans_per_trace(Some(0)));
+    drop(Span::root("root", SpanContext::random()));
+    fastrace::flush();
+    assert_eq!(spans.lock().len(), 1);
+}
+
+#[test]
+#[serial]
 fn trace_limit_includes_root_events_and_local_batches() {
     let (reporter, spans) = TestReporter::new();
-    fastrace::set_reporter(reporter, Config::default().max_spans_per_trace(Some(4)));
+    fastrace::set_reporter(reporter, Config::default().max_entries_per_trace(Some(4)));
     let root = Span::root("root", SpanContext::random());
     root.add_event(Event::new("event"));
     let late = Span::enter_with_parent("late", &root);
@@ -85,7 +96,7 @@ fn shared_local_batch_respects_each_roots_limit() {
     let local = collector.collect();
     for (limit, expected) in [(Some(0), 0), (Some(1), 1), (Some(4), 4), (None, 9)] {
         let (reporter, spans) = TestReporter::new();
-        fastrace::set_reporter(reporter, Config::default().max_spans_per_trace(limit));
+        fastrace::set_reporter(reporter, Config::default().max_entries_per_trace(limit));
         let context = SpanContext::random();
         let root = Span::root("root", context);
         assert_eq!(
@@ -189,9 +200,7 @@ fn full_queues_discard_batches_without_replay() {
     drop(late);
     drop(Span::root("recovered", SpanContext::random()));
     fastrace::flush();
-    let mut names: Vec<_> = received.try_iter().collect();
-    names.sort();
-    assert_eq!(names, ["late", "recovered"]);
+    assert_eq!(received.try_iter().collect::<Vec<_>>(), ["recovered"]);
 }
 
 #[test]
@@ -460,12 +469,207 @@ fn replacing_a_panicking_reporter_recovers_flush() {
 
 #[test]
 #[serial]
+fn truncation_keeps_ancestors_and_root_items() {
+    let (reporter, spans) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default().max_entries_per_trace(Some(7)));
+    let root = Span::root("root", SpanContext::random());
+    let handler = Span::enter_with_parent("handler", &root);
+    let query = Span::enter_with_parent("query", &handler);
+    for _ in 0..100 {
+        drop(Span::enter_with_parent("row", &query));
+    }
+    drop(query);
+    drop(handler);
+    root.add_event(Event::new("timeout"));
+    root.add_property(|| ("status", "500"));
+    root.add_event(Event::new("failed"));
+    drop(root);
+    fastrace::flush();
+    let records = spans.lock();
+    assert_eq!(records.len(), 4);
+    let root = records.iter().find(|s| s.name == "root").unwrap();
+    assert_eq!(root.properties, [("status".into(), "500".into())]);
+    assert_eq!(root.events[0].name, "timeout");
+    assert_eq!(root.events[1].name, "failed");
+    let handler = records.iter().find(|s| s.name == "handler").unwrap();
+    let query = records.iter().find(|s| s.name == "query").unwrap();
+    let row = records.iter().find(|s| s.name == "row").unwrap();
+    assert_eq!(handler.parent_id, root.span_id);
+    assert_eq!(query.parent_id, handler.span_id);
+    assert_eq!(row.parent_id, query.span_id);
+}
+
+#[test]
+#[serial]
+fn root_events_keep_their_order_while_parents_finish() {
+    let (reporter, spans) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default().max_entries_per_trace(Some(5)));
+    let root = Span::root("root", SpanContext::random());
+    let parent = Span::enter_with_parent("parent", &root);
+    drop(Span::enter_with_parent("first", &parent));
+    root.add_event(Event::new("start"));
+    drop(Span::enter_with_parent("second", &parent));
+    root.add_event(Event::new("timeout"));
+    drop(parent);
+    root.add_event(Event::new("failed"));
+    root.add_event(Event::new("excess"));
+    drop(root);
+    fastrace::flush();
+    let records = spans.lock();
+    assert_eq!(records.len(), 2);
+    let root = records.iter().find(|s| s.name == "root").unwrap();
+    let parent = records.iter().find(|s| s.name == "parent").unwrap();
+    assert_eq!(parent.parent_id, root.span_id);
+    let events: Vec<_> = root.events.iter().map(|e| e.name.as_ref()).collect();
+    assert_eq!(events, ["start", "timeout", "failed"]);
+}
+
+#[test]
+#[serial]
+fn mixed_children_keep_their_local_ancestors() {
+    let (reporter, spans) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default().max_entries_per_trace(Some(4)));
+    let root = Span::root("root", SpanContext::random());
+    let guard = root.set_local_parent();
+    let outer = LocalSpan::enter_with_local_parent("outer");
+    let inner = LocalSpan::enter_with_local_parent("inner");
+    for _ in 0..10 {
+        drop(Span::enter_with_local_parent("child"));
+    }
+    drop(inner);
+    drop(outer);
+    drop(guard);
+    drop(root);
+    fastrace::flush();
+    let records = spans.lock();
+    assert_eq!(records.len(), 4);
+    let mut current = records.iter().find(|s| s.name == "child").unwrap();
+    for name in ["inner", "outer", "root"] {
+        current = records
+            .iter()
+            .find(|s| s.span_id == current.parent_id)
+            .unwrap();
+        assert_eq!(current.name, name);
+    }
+}
+
+#[test]
+#[serial]
+fn concurrent_children_reserve_their_late_parent_once() {
+    let (reporter, spans) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default().max_entries_per_trace(Some(5)));
+    let root = Span::root("root", SpanContext::random());
+    let parent = Span::enter_with_parent("parent", &root);
+    let barrier = std::sync::Barrier::new(8);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                barrier.wait();
+                drop(Span::enter_with_parent("child", &parent));
+            });
+        }
+    });
+    drop(root);
+    fastrace::flush();
+    drop(parent);
+    fastrace::flush();
+    let records = spans.lock();
+    assert_eq!(records.len(), 5);
+    let parent = records.iter().find(|s| s.name == "parent").unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|s| s.parent_id == parent.span_id)
+            .count(),
+        3
+    );
+}
+
+#[test]
+#[serial]
+fn unrecorded_spans_keep_the_context_without_evaluating_properties() {
+    for sampled in [true, false] {
+        let (reporter, spans) = TestReporter::new();
+        let config = Config::default().max_entries_per_trace(Some(if sampled { 0 } else { 10 }));
+        fastrace::set_reporter(reporter, config);
+        let unused = || -> (&'static str, &'static str) { panic!("unexpected property") };
+        let root = Span::root("root", SpanContext::random().sampled(sampled)).with_property(unused);
+        root.add_property(unused);
+        let guard = root.set_local_parent();
+        let parent = SpanContext::from_span(&root).unwrap();
+        assert_eq!(SpanContext::current_local_parent(), Some(parent));
+        {
+            let _local = LocalSpan::enter_with_local_parent("child").with_property(unused);
+            LocalSpan::add_property(unused);
+            let inner = SpanContext::current_local_parent().unwrap();
+            assert_eq!(inner.trace_id, parent.trace_id);
+            assert_eq!(inner.sampled, sampled);
+            assert_eq!(inner.span_id != parent.span_id, sampled);
+            let child = Span::enter_with_local_parent("nested").with_property(unused);
+            assert_eq!(
+                SpanContext::from_span(&child).unwrap().trace_id,
+                parent.trace_id
+            );
+        }
+        assert_eq!(SpanContext::current_local_parent(), Some(parent));
+        drop(guard);
+        drop(root);
+        fastrace::flush();
+        assert!(spans.lock().is_empty());
+    }
+}
+
+#[test]
+#[serial]
+fn long_traces_leave_room_for_short_requests() {
+    let (reporter, spans) = TestReporter::new();
+    fastrace::set_reporter(reporter, Config::default());
+    let collector = LocalCollector::start();
+    for _ in 0..10_240 {
+        drop(LocalSpan::enter_with_local_parent("held"));
+    }
+    let batch = collector.collect();
+    let mut active = Vec::new();
+    for _ in 0..17 {
+        let root = Span::root("long", SpanContext::random());
+        root.push_child_spans(batch.clone());
+        active.push(root);
+    }
+    let request = Span::root("request", SpanContext::random());
+    let handler = Span::enter_with_parent("handler", &request);
+    for _ in 0..20 {
+        drop(Span::enter_with_parent("query", &handler));
+    }
+    drop(handler);
+    request.add_property(|| ("status", "200"));
+    drop(request);
+    fastrace::flush();
+    for root in active {
+        root.cancel();
+    }
+    let records = spans.lock();
+    assert_eq!(records.len(), 22);
+    let request = records.iter().find(|s| s.name == "request").unwrap();
+    assert_eq!(request.properties, [("status".into(), "200".into())]);
+    let handler = records.iter().find(|s| s.name == "handler").unwrap();
+    assert_eq!(handler.parent_id, request.span_id);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|s| s.parent_id == handler.span_id)
+            .count(),
+        20
+    );
+}
+
+#[test]
+#[serial]
 fn local_batches_use_remaining_budget() {
     let (reporter, spans) = TestReporter::new();
     fastrace::set_reporter(
         reporter,
         Config::default()
-            .max_spans_per_trace(None)
+            .max_entries_per_trace(None)
             .report_interval(Duration::from_secs(60)),
     );
     fastrace::flush();
@@ -484,6 +688,12 @@ fn local_batches_use_remaining_budget() {
         drop(LocalSpan::enter_with_local_parent("shared"));
     }
     let shared = collector.collect();
+    let mut active = Vec::new();
+    for _ in 1..(10_240 / BLOCK_SIZE) {
+        let mid = Span::root("mid", SpanContext::random());
+        mid.push_child_spans(shared.clone());
+        active.push(mid);
+    }
     let root = Span::root("root", SpanContext::random());
     root.push_child_spans(shared.clone());
     drop(root);
@@ -509,6 +719,9 @@ fn local_batches_use_remaining_budget() {
     records.clear();
     drop(records);
     held.cancel();
+    for mid in active {
+        mid.cancel();
+    }
     let root = Span::root("root", SpanContext::random());
     root.push_child_spans(shared);
     drop(root);

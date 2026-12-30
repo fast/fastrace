@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use fastant::Instant;
 
-use crate::collector::CollectToken;
-use crate::collector::trace::Trace;
+use crate::local::local_span_line::Target;
 use crate::local::local_span_stack::LOCAL_SPAN_STACK;
 use crate::local::local_span_stack::LocalSpanStack;
 use crate::local::local_span_stack::SpanLineHandle;
@@ -109,7 +108,7 @@ impl LocalCollector {
         #[cfg(feature = "enable")]
         {
             LOCAL_SPAN_STACK
-                .try_with(|stack| Self::new(None, None, stack.clone()))
+                .try_with(|stack| Self::new(None, Target::Local, stack.clone()))
                 .unwrap_or_default()
         }
     }
@@ -123,7 +122,7 @@ impl LocalCollector {
         #[cfg(feature = "enable")]
         {
             LocalSpans {
-                inner: Arc::new(self.collect_spans_and_token().0),
+                inner: Arc::new(self.finish().0),
             }
         }
     }
@@ -132,31 +131,21 @@ impl LocalCollector {
 #[cfg(feature = "enable")]
 impl LocalCollector {
     pub(crate) fn new(
-        collect_token: Option<CollectToken>,
-        trace: Option<Arc<Trace>>,
+        parent: Option<SpanContext>,
+        target: Target,
         stack: Rc<RefCell<LocalSpanStack>>,
     ) -> Self {
-        let span_line_epoch = {
-            let stack = &mut (*stack).borrow_mut();
-            let handle = stack.register_span_line(collect_token);
-            if handle.is_some() {
-                stack.current_span_line().unwrap().trace = trace;
-            }
-            handle
-        };
-
+        let handle = stack.borrow_mut().register_span_line(parent, target);
         Self {
-            inner: span_line_epoch.map(move |span_line_handle| LocalCollectorInner {
+            inner: handle.map(move |span_line_handle| LocalCollectorInner {
                 stack,
                 span_line_handle,
             }),
         }
     }
 
-    pub(crate) fn collect_spans_and_token(
-        mut self,
-    ) -> (LocalSpansInner, Option<CollectToken>, Option<Arc<Trace>>) {
-        let (spans, collect_token, trace) = self
+    pub(crate) fn finish(mut self) -> (LocalSpansInner, Option<SpanContext>, Target) {
+        let (spans, parent, target) = self
             .inner
             .take()
             .and_then(
@@ -175,8 +164,8 @@ impl LocalCollector {
                 spans,
                 end_time: Instant::now(),
             },
-            collect_token,
-            trace,
+            parent,
+            target,
         )
     }
 }
@@ -247,7 +236,6 @@ impl LocalSpans {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collector::CollectToken;
     use crate::collector::SpanId;
     use crate::prelude::LocalSpan;
     use crate::prelude::TraceId;
@@ -257,25 +245,19 @@ mod tests {
     #[test]
     fn local_collector_basic() {
         let stack = Rc::new(RefCell::new(LocalSpanStack::with_capacity(16)));
-        let collector1 = LocalCollector::new(None, None, stack.clone());
+        let collector1 = LocalCollector::new(None, Target::Local, stack.clone());
 
         let span1 = stack.borrow_mut().enter_span("span1").unwrap();
         {
-            let token2 = CollectToken {
-                trace_id: TraceId(1234),
-                parent_id: SpanId::default(),
-                collect_id: 42,
-                is_root: false,
-                is_sampled: true,
-            };
-            let collector2 = LocalCollector::new(Some(token2), None, stack.clone());
+            let parent2 = SpanContext::new(TraceId(1234), SpanId::default());
+            let collector2 = LocalCollector::new(Some(parent2), Target::Local, stack.clone());
             let span2 = stack.borrow_mut().enter_span("span2").unwrap();
             let span3 = stack.borrow_mut().enter_span("span3").unwrap();
             stack.borrow_mut().exit_span(span3);
             stack.borrow_mut().exit_span(span2);
 
-            let (spans, token, _) = collector2.collect_spans_and_token();
-            assert_eq!(token.unwrap(), token2);
+            let (spans, context, _) = collector2.finish();
+            assert_eq!(context.unwrap(), parent2);
             assert_eq!(
                 tree_str_from_raw_spans(spans.spans),
                 r"
@@ -297,18 +279,12 @@ span1 []
     #[test]
     fn drop_without_collect() {
         let stack = Rc::new(RefCell::new(LocalSpanStack::with_capacity(16)));
-        let collector1 = LocalCollector::new(None, None, stack.clone());
+        let collector1 = LocalCollector::new(None, Target::Local, stack.clone());
 
         let span1 = stack.borrow_mut().enter_span("span1").unwrap();
         {
-            let token2 = CollectToken {
-                trace_id: TraceId(1234),
-                parent_id: SpanId::default(),
-                collect_id: 42,
-                is_root: false,
-                is_sampled: true,
-            };
-            let collector2 = LocalCollector::new(Some(token2), None, stack.clone());
+            let parent2 = SpanContext::new(TraceId(1234), SpanId::default());
+            let collector2 = LocalCollector::new(Some(parent2), Target::Local, stack.clone());
             let span2 = stack.borrow_mut().enter_span("span2").unwrap();
             let span3 = stack.borrow_mut().enter_span("span3").unwrap();
             stack.borrow_mut().exit_span(span3);

@@ -74,7 +74,7 @@ pub struct CollectToken {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct Config {
     pub(crate) report_interval: Duration,
-    pub(crate) max_spans_per_trace: Option<usize>,
+    pub(crate) max_entries_per_trace: Option<usize>,
 }
 
 impl Config {
@@ -108,9 +108,14 @@ impl Config {
 
     /// Sets a soft limit for the total number of spans and events in a trace, typically
     /// used to prevent out-of-memory issues.
-    pub fn max_spans_per_trace(self, max_spans_per_trace: Option<usize>) -> Self {
+    #[deprecated(since = "0.7.10", note = "This method is now a no-op.")]
+    pub fn max_spans_per_trace(self, _max_spans_per_trace: Option<usize>) -> Self {
+        self
+    }
+
+    pub fn max_entries_per_trace(self, max_entries_per_trace: Option<usize>) -> Self {
         Self {
-            max_spans_per_trace,
+            max_entries_per_trace,
             ..self
         }
     }
@@ -126,7 +131,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             report_interval: Duration::from_secs(1),
-            max_spans_per_trace: Some(DEFAULT_CAPACITY),
+            max_entries_per_trace: Some(DEFAULT_CAPACITY),
         }
     }
 }

@@ -94,7 +94,7 @@ struct GlobalCollector {
 impl GlobalCollector {
     fn start(reporter: impl Reporter, config: Config) {
         let mut global = GLOBAL_COLLECTOR.lock();
-        let limit = config.max_spans_per_trace.unwrap_or(usize::MAX);
+        let limit = config.max_entries_per_trace.unwrap_or(usize::MAX);
         if let Some(collector) = global.as_mut() {
             collector.reporter = Box::new(reporter);
             collector.config = config;
@@ -271,7 +271,7 @@ impl Records {
 
     fn push(&mut self, span: RawSpan, trace_id: TraceId, parent_id: SpanId) {
         match span.raw_kind {
-            RawKind::Span => {
+            RawKind::Span | RawKind::Parent => {
                 let begin_time_unix_ns = span.begin_instant.as_unix_nanos(&self.anchor);
                 let end_time_unix_ns = span.end_instant.as_unix_nanos(&self.anchor);
                 self.spans.push(SpanRecord {

@@ -4,41 +4,66 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::Event;
-use crate::collector::CollectToken;
 use crate::collector::SpanContext;
+use crate::collector::SpanId;
 use crate::collector::trace::Trace;
 use crate::local::span_queue::SpanHandle;
 use crate::local::span_queue::SpanQueue;
 use crate::util::RawSpans;
 
-pub type CollectedSpans = (RawSpans, Option<CollectToken>, Option<Arc<Trace>>);
+pub type CollectedSpans = (RawSpans, Option<SpanContext>, Target);
+
+#[derive(Default)]
+pub enum Target {
+    #[default]
+    Local,
+    Context,
+    Record {
+        trace: Arc<Trace>,
+        reserved: usize,
+    },
+}
 
 pub struct SpanLine {
-    pub trace: Option<Arc<Trace>>,
+    target: Target,
     span_queue: SpanQueue,
     epoch: usize,
-    collect_token: Option<CollectToken>,
-    is_sampled: bool,
+    parent: Option<SpanContext>,
 }
 
 impl SpanLine {
     pub fn new(
         capacity: usize,
         span_line_epoch: usize,
-        collect_token: Option<CollectToken>,
+        parent: Option<SpanContext>,
+        target: Target,
     ) -> Self {
-        let is_sampled = match &collect_token {
-            Some(token) => token.is_sampled,
-            None => true,
-        };
-
         Self {
             span_queue: SpanQueue::with_capacity(capacity),
-            trace: None,
+            target,
             epoch: span_line_epoch,
-            collect_token,
-            is_sampled,
+            parent,
         }
+    }
+
+    fn recording(&self) -> bool {
+        !matches!(self.target, Target::Context)
+    }
+
+    pub fn for_children(&mut self) -> Option<Arc<Trace>> {
+        let Target::Record { trace, reserved } = &mut self.target else {
+            return None;
+        };
+        if self.span_queue.current_parent_id().is_some() {
+            let end = self.span_queue.len();
+            if *reserved < end {
+                *reserved += trace.reserve_local(end - *reserved);
+                if *reserved < end {
+                    return None;
+                }
+            }
+        }
+        Some(trace.clone())
     }
 
     #[inline]
@@ -48,12 +73,17 @@ impl SpanLine {
 
     #[inline]
     pub fn start_span(&mut self, name: impl Into<Cow<'static, str>>) -> Option<LocalSpanHandle> {
-        if !self.is_sampled {
-            return None;
-        }
-
+        let span_handle = if self.recording() {
+            Handle::Recorded(self.span_queue.start_span(name)?)
+        } else {
+            let context = self.parent.as_mut()?;
+            if !context.sampled {
+                return None;
+            }
+            Handle::Context(std::mem::replace(&mut context.span_id, SpanId::next_id()))
+        };
         Some(LocalSpanHandle {
-            span_handle: self.span_queue.start_span(name)?,
+            span_handle,
             span_line_epoch: self.epoch,
         })
     }
@@ -61,13 +91,16 @@ impl SpanLine {
     #[inline]
     pub fn finish_span(&mut self, handle: LocalSpanHandle) {
         if self.epoch == handle.span_line_epoch {
-            self.span_queue.finish_span(handle.span_handle);
+            match handle.span_handle {
+                Handle::Recorded(h) => self.span_queue.finish_span(h),
+                Handle::Context(id) => self.parent.as_mut().unwrap().span_id = id,
+            }
         }
     }
 
     #[inline]
     pub fn add_event(&mut self, event: Event) {
-        if !self.is_sampled {
+        if !self.recording() {
             return;
         }
 
@@ -82,7 +115,7 @@ impl SpanLine {
         I: IntoIterator<Item = (K, V)>,
         F: FnOnce() -> I,
     {
-        if !self.is_sampled {
+        if !self.recording() {
             return;
         }
 
@@ -91,7 +124,7 @@ impl SpanLine {
 
     #[inline]
     pub fn add_link(&mut self, link: SpanContext) {
-        if !self.is_sampled {
+        if !self.recording() {
             return;
         }
 
@@ -106,51 +139,46 @@ impl SpanLine {
         I: IntoIterator<Item = (K, V)>,
         F: FnOnce() -> I,
     {
-        if !self.is_sampled {
-            return;
-        }
-
-        if self.epoch == handle.span_line_epoch {
-            self.span_queue
-                .with_properties(&handle.span_handle, properties());
+        if self.epoch == handle.span_line_epoch
+            && let Handle::Recorded(h) = &handle.span_handle
+        {
+            self.span_queue.with_properties(h, properties());
         }
     }
 
     #[inline]
     pub fn with_link(&mut self, handle: &LocalSpanHandle, link: SpanContext) {
-        if !self.is_sampled {
-            return;
-        }
-
-        if self.epoch == handle.span_line_epoch {
-            self.span_queue.with_link(&handle.span_handle, link);
+        if self.epoch == handle.span_line_epoch
+            && let Handle::Recorded(h) = &handle.span_handle
+        {
+            self.span_queue.with_link(h, link);
         }
     }
 
     #[inline]
-    pub fn current_collect_token(&self) -> Option<CollectToken> {
-        self.collect_token.as_ref().map(|item| CollectToken {
-            trace_id: item.trace_id,
-            parent_id: self
-                .span_queue
-                .current_parent_id()
-                .unwrap_or(item.parent_id),
-            collect_id: item.collect_id,
-            is_root: item.is_root,
-            is_sampled: item.is_sampled,
-        })
+    pub fn current_parent(&self) -> Option<SpanContext> {
+        let mut parent = self.parent?;
+        if let Some(id) = self.span_queue.current_parent_id() {
+            parent.span_id = id;
+        }
+        Some(parent)
     }
 
     #[inline]
     pub fn collect(self, span_line_epoch: usize) -> Option<CollectedSpans> {
         (self.epoch == span_line_epoch)
-            .then(move || (self.span_queue.take_queue(), self.collect_token, self.trace))
+            .then(move || (self.span_queue.take_queue(), self.parent, self.target))
     }
 }
 
 pub struct LocalSpanHandle {
     pub span_line_epoch: usize,
-    span_handle: SpanHandle,
+    span_handle: Handle,
+}
+
+enum Handle {
+    Recorded(SpanHandle),
+    Context(SpanId),
 }
 
 #[cfg(test)]
@@ -162,7 +190,7 @@ mod tests {
 
     #[test]
     fn span_line_basic() {
-        let mut span_line = SpanLine::new(16, 1, None);
+        let mut span_line = SpanLine::new(16, 1, None, Target::Local);
         {
             let span1 = span_line.start_span("span1").unwrap();
             {
@@ -176,8 +204,8 @@ mod tests {
             }
             span_line.finish_span(span1);
         }
-        let (spans, collect_token, _) = span_line.collect(1).unwrap();
-        assert!(collect_token.is_none());
+        let (spans, parent, _) = span_line.collect(1).unwrap();
+        assert!(parent.is_none());
         assert_eq!(
             tree_str_from_raw_spans(spans),
             r#"
@@ -189,38 +217,29 @@ span1 []
     }
 
     #[test]
-    fn current_collect_token() {
-        let token = CollectToken {
-            trace_id: TraceId(1234),
-            parent_id: SpanId::default(),
-            collect_id: 42,
-            is_root: false,
-            is_sampled: true,
-        };
-        let mut span_line = SpanLine::new(16, 1, Some(token));
+    fn current_parent() {
+        let context = SpanContext::new(TraceId(1234), SpanId::default());
+        let mut span_line = SpanLine::new(16, 1, Some(context), Target::Local);
 
-        let current_token = span_line.current_collect_token().unwrap();
-        assert_eq!(current_token, token);
+        let current = span_line.current_parent().unwrap();
+        assert_eq!(current, context);
 
         let span = span_line.start_span("span").unwrap();
-        let current_token = span_line.current_collect_token().unwrap();
+        let current = span_line.current_parent().unwrap();
         assert_eq!(
-            current_token,
-            CollectToken {
-                trace_id: TraceId(1234),
-                parent_id: span_line.span_queue.current_parent_id().unwrap(),
-                collect_id: 42,
-                is_root: false,
-                is_sampled: true,
-            }
+            current,
+            SpanContext::new(
+                TraceId(1234),
+                span_line.span_queue.current_parent_id().unwrap()
+            )
         );
         span_line.finish_span(span);
 
-        let current_token = span_line.current_collect_token().unwrap();
-        assert_eq!(current_token, token);
+        let current = span_line.current_parent().unwrap();
+        assert_eq!(current, context);
 
-        let (spans, collect_token, _) = span_line.collect(1).unwrap();
-        assert_eq!(collect_token.unwrap(), token);
+        let (spans, parent, _) = span_line.collect(1).unwrap();
+        assert_eq!(parent.unwrap(), context);
         assert_eq!(
             tree_str_from_raw_spans(spans),
             r#"
@@ -231,8 +250,8 @@ span []
 
     #[test]
     fn unmatched_epoch_add_properties() {
-        let mut span_line1 = SpanLine::new(16, 1, None);
-        let mut span_line2 = SpanLine::new(16, 2, None);
+        let mut span_line1 = SpanLine::new(16, 1, None, Target::Local);
+        let mut span_line2 = SpanLine::new(16, 2, None, Target::Local);
         assert_eq!(span_line1.span_line_epoch(), 1);
         assert_eq!(span_line2.span_line_epoch(), 2);
 
@@ -250,40 +269,33 @@ span []
 
     #[test]
     fn unmatched_epoch_finish_span() {
-        let item = CollectToken {
-            trace_id: TraceId(1234),
-            parent_id: SpanId::default(),
-            collect_id: 42,
-            is_root: false,
-            is_sampled: true,
-        };
-        let mut span_line1 = SpanLine::new(16, 1, Some(item));
-        let mut span_line2 = SpanLine::new(16, 2, None);
+        let item = SpanContext::new(TraceId(1234), SpanId::default());
+        let mut span_line1 = SpanLine::new(16, 1, Some(item), Target::Local);
+        let mut span_line2 = SpanLine::new(16, 2, None, Target::Local);
         assert_eq!(span_line1.span_line_epoch(), 1);
         assert_eq!(span_line2.span_line_epoch(), 2);
 
         let span = span_line1.start_span("span").unwrap();
-        let token_before_finish = span_line1.current_collect_token().unwrap();
+        let before = span_line1.current_parent().unwrap();
         span_line2.finish_span(span);
 
-        let token_after_finish = span_line1.current_collect_token().unwrap();
-        // the span failed to finish
-        assert_eq!(token_before_finish, token_after_finish);
+        let after = span_line1.current_parent().unwrap();
+        assert_eq!(before, after);
 
-        let (spans, collect_token, _) = span_line1.collect(1).unwrap();
-        let collect_token = collect_token.unwrap();
-        assert_eq!(collect_token, item);
+        let (spans, parent, _) = span_line1.collect(1).unwrap();
+        let parent = parent.unwrap();
+        assert_eq!(parent, item);
         assert_eq!(spans.len(), 1);
 
-        let (spans, collect_token, _) = span_line2.collect(2).unwrap();
-        assert!(collect_token.is_none());
+        let (spans, parent, _) = span_line2.collect(2).unwrap();
+        assert!(parent.is_none());
         assert!(spans.is_empty());
     }
 
     #[test]
     fn unmatched_epoch_collect() {
-        let span_line1 = SpanLine::new(16, 1, None);
-        let span_line2 = SpanLine::new(16, 2, None);
+        let span_line1 = SpanLine::new(16, 1, None, Target::Local);
+        let span_line2 = SpanLine::new(16, 2, None, Target::Local);
         assert_eq!(span_line1.span_line_epoch(), 1);
         assert_eq!(span_line2.span_line_epoch(), 2);
         assert!(span_line1.collect(2).is_none());

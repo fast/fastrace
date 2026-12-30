@@ -5,12 +5,13 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fastant::Instant;
 
 use crate::Event;
-use crate::collector::CollectToken;
 use crate::collector::SpanContext;
 use crate::collector::SpanId;
 use crate::collector::SpanSet;
@@ -19,6 +20,7 @@ use crate::collector::trace::Trace;
 use crate::local::LocalCollector;
 use crate::local::LocalSpans;
 use crate::local::local_collector::LocalSpansInner;
+use crate::local::local_span_line::Target;
 use crate::local::local_span_stack::LOCAL_SPAN_STACK;
 use crate::local::local_span_stack::LocalSpanStack;
 use crate::local::raw_span::RawKind;
@@ -42,6 +44,7 @@ pub(crate) struct SpanInner {
     properties: Properties,
     links: Vec<SpanContext>,
     is_root: bool,
+    reserved: AtomicBool,
     is_sampled: bool,
     trace: Option<Arc<Trace>>,
 }
@@ -111,7 +114,7 @@ impl Span {
     /// let root = Span::root("root", SpanContext::random());
     ///
     /// let child = Span::enter_with_parent("child", &root);
-    #[inline]
+    #[inline(always)]
     pub fn enter_with_parent(name: impl Into<Cow<'static, str>>, parent: &Span) -> Self {
         #[cfg(not(feature = "enable"))]
         {
@@ -126,7 +129,7 @@ impl Span {
                     inner.context(),
                     false,
                     name,
-                    inner.trace.clone(),
+                    inner.for_children().cloned(),
                 ),
                 None => Span::noop(),
             }
@@ -298,7 +301,9 @@ impl Span {
         F: FnOnce() -> I,
     {
         #[cfg(feature = "enable")]
-        if let Some(inner) = self.inner.as_mut() {
+        if let Some(inner) = self.inner.as_mut()
+            && inner.trace.is_some()
+        {
             inner.add_properties(properties);
         }
         self
@@ -391,7 +396,9 @@ impl Span {
     #[inline]
     pub fn with_link(mut self, link: SpanContext) -> Self {
         #[cfg(feature = "enable")]
-        if let Some(inner) = self.inner.as_mut() {
+        if let Some(inner) = self.inner.as_mut()
+            && inner.trace.is_some()
+        {
             inner.add_link(link);
         }
         self
@@ -519,11 +526,12 @@ impl Span {
     #[inline]
     fn add_item(&self, kind: RawKind, name: Cow<'static, str>, init: impl FnOnce(&mut RawSpan)) {
         let Some(inner) = &self.inner else { return };
+        let Some(trace) = inner.for_children() else {
+            return;
+        };
         let mut item = RawSpan::begin_with(SpanId::next_id(), None, Instant::now(), name, kind);
         init(&mut item);
-        if let Some(trace) = &inner.trace {
-            trace.push(inner.id, item);
-        }
+        trace.push(inner.id, item, inner.is_root);
     }
 
     #[inline]
@@ -544,6 +552,7 @@ impl Span {
                 properties: Vec::new(),
                 links: Vec::new(),
                 is_root,
+                reserved: AtomicBool::new(false),
                 is_sampled: parent.sampled,
                 trace,
             }),
@@ -557,20 +566,10 @@ impl Span {
         let Some(line) = stack.current_span_line() else {
             return Self::noop();
         };
-        match line.current_collect_token() {
-            Some(token) => Span::new(
-                SpanId::next_id(),
-                SpanContext {
-                    trace_id: token.trace_id,
-                    span_id: token.parent_id,
-                    sampled: token.is_sampled,
-                },
-                token.is_root,
-                name,
-                line.trace.clone(),
-            ),
-            None => Self::noop(),
-        }
+        let Some(parent) = line.current_parent() else {
+            return Self::noop();
+        };
+        Span::new(SpanId::next_id(), parent, false, name, line.for_children())
     }
 
     pub(crate) fn attach_into_stack(
@@ -586,6 +585,18 @@ impl Span {
 
 #[cfg(feature = "enable")]
 impl SpanInner {
+    #[inline(always)]
+    fn for_children(&self) -> Option<&Arc<Trace>> {
+        let trace = self.trace.as_ref()?;
+        if self.is_root
+            || self.reserved.load(Ordering::Relaxed)
+            || trace.reserve_parent(&self.reserved)
+        {
+            return Some(trace);
+        }
+        None
+    }
+
     #[inline]
     fn add_properties<K, V, I, F>(&mut self, properties: F)
     where
@@ -605,17 +616,14 @@ impl SpanInner {
 
     #[inline]
     fn capture_local_spans(&self, stack: Rc<RefCell<LocalSpanStack>>) -> LocalParentGuard {
-        let token = CollectToken {
-            trace_id: self.trace_id,
-            parent_id: self.id,
-            collect_id: self
-                .trace
-                .as_ref()
-                .map_or(self.id.0 as usize, |trace| trace.collect_id),
-            is_root: false,
-            is_sampled: self.is_sampled,
+        let target = match self.for_children() {
+            Some(trace) => Target::Record {
+                trace: trace.clone(),
+                reserved: 0,
+            },
+            None => Target::Context,
         };
-        let collector = LocalCollector::new(Some(token), self.trace.clone(), stack);
+        let collector = LocalCollector::new(Some(self.context()), target, stack);
 
         LocalParentGuard {
             inner: Some(collector),
@@ -628,8 +636,8 @@ impl SpanInner {
             return;
         }
 
-        if let Some(trace) = &self.trace {
-            trace.submit(self.id, SpanSet::SharedLocalSpans(local_spans));
+        if let Some(trace) = self.for_children() {
+            trace.submit(self.id, SpanSet::SharedLocalSpans(local_spans), 0);
         }
     }
 
@@ -655,6 +663,7 @@ impl Drop for Span {
             links,
             parent_id,
             is_root,
+            reserved,
             trace: Some(trace),
             ..
         }) = self.inner.take()
@@ -667,12 +676,16 @@ impl Drop for Span {
                 links,
                 parent_id: None,
                 end_instant: Instant::now(),
-                raw_kind: RawKind::Span,
+                raw_kind: if reserved.into_inner() {
+                    RawKind::Parent
+                } else {
+                    RawKind::Span
+                },
             };
             if is_root {
                 trace.finish(parent_id, raw_span);
             } else {
-                trace.push(parent_id, raw_span);
+                trace.push(parent_id, raw_span, false);
             }
         }
     }
@@ -695,11 +708,11 @@ impl Drop for LocalParentGuard {
     fn drop(&mut self) {
         #[cfg(feature = "enable")]
         if let Some(collector) = self.inner.take() {
-            let (spans, token, trace) = collector.collect_spans_and_token();
+            let (spans, parent, target) = collector.finish();
             if !spans.spans.is_empty()
-                && let (Some(token), Some(trace)) = (token, trace)
+                && let (Some(parent), Target::Record { trace, reserved }) = (parent, target)
             {
-                trace.submit(token.parent_id, SpanSet::LocalSpansInner(spans));
+                trace.submit(parent.span_id, SpanSet::LocalSpansInner(spans), reserved);
             }
         }
     }
@@ -799,7 +812,7 @@ mod tests {
             let parent5 = Span::root("parent5", parent_ctx);
 
             let stack = Rc::new(RefCell::new(LocalSpanStack::with_capacity(16)));
-            let collector = LocalCollector::new(None, None, stack.clone());
+            let collector = LocalCollector::new(None, Target::Local, stack.clone());
             {
                 let _s = LocalSpan::enter_with_stack("child", stack);
             }

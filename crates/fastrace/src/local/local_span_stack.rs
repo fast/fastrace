@@ -5,12 +5,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::Event;
-use crate::collector::CollectToken;
 use crate::collector::DEFAULT_CAPACITY;
 use crate::collector::SpanContext;
 use crate::local::local_span_line::CollectedSpans;
 use crate::local::local_span_line::LocalSpanHandle;
 use crate::local::local_span_line::SpanLine;
+use crate::local::local_span_line::Target;
 
 const DEFAULT_SPAN_STACK_SIZE: usize = 4096;
 
@@ -65,16 +65,11 @@ impl LocalSpanStack {
         }
     }
 
-    /// Register a new span line to the span stack. If succeed, return a span line epoch which can
-    /// be used to unregister the span line via [`LocalSpanStack::unregister_and_collect`]. If
-    /// the size of the span stack is greater than the `capacity`, registration will fail
-    /// and a `None` will be returned.
-    ///
-    /// [`LocalSpanStack::unregister_and_collect`](LocalSpanStack::unregister_and_collect)
     #[inline]
     pub fn register_span_line(
         &mut self,
-        collect_token: Option<CollectToken>,
+        parent: Option<SpanContext>,
+        target: Target,
     ) -> Option<SpanLineHandle> {
         if self.span_lines.len() >= self.capacity {
             return None;
@@ -83,7 +78,7 @@ impl LocalSpanStack {
         let epoch = self.next_span_line_epoch;
         self.next_span_line_epoch = self.next_span_line_epoch.wrapping_add(1);
 
-        let span_line = SpanLine::new(DEFAULT_CAPACITY, epoch, collect_token);
+        let span_line = SpanLine::new(DEFAULT_CAPACITY, epoch, parent, target);
         self.span_lines.push(span_line);
         Some(SpanLineHandle {
             span_line_epoch: epoch,
@@ -148,9 +143,8 @@ impl LocalSpanStack {
         }
     }
 
-    pub fn current_collect_token(&mut self) -> Option<CollectToken> {
-        let span_line = self.current_span_line()?;
-        span_line.current_collect_token()
+    pub fn current_parent(&self) -> Option<SpanContext> {
+        self.span_lines.last()?.current_parent()
     }
 
     #[inline]
@@ -166,7 +160,6 @@ pub struct SpanLineHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collector::CollectToken;
     use crate::collector::SpanId;
     use crate::prelude::TraceId;
     use crate::util::tree::tree_str_from_raw_spans;
@@ -175,14 +168,10 @@ mod tests {
     fn span_stack_basic() {
         let mut span_stack = LocalSpanStack::with_capacity(16);
 
-        let token1 = CollectToken {
-            trace_id: TraceId(1234),
-            parent_id: SpanId::default(),
-            collect_id: 42,
-            is_root: false,
-            is_sampled: true,
-        };
-        let span_line1 = span_stack.register_span_line(Some(token1)).unwrap();
+        let parent1 = SpanContext::new(TraceId(1234), SpanId::default());
+        let span_line1 = span_stack
+            .register_span_line(Some(parent1), Target::Local)
+            .unwrap();
         {
             {
                 let span1 = span_stack.enter_span("span1").unwrap();
@@ -193,14 +182,10 @@ mod tests {
                 span_stack.exit_span(span1);
             }
 
-            let token2 = CollectToken {
-                trace_id: TraceId(1235),
-                parent_id: SpanId::default(),
-                collect_id: 48,
-                is_root: false,
-                is_sampled: true,
-            };
-            let span_line2 = span_stack.register_span_line(Some(token2)).unwrap();
+            let parent2 = SpanContext::new(TraceId(1235), SpanId::default());
+            let span_line2 = span_stack
+                .register_span_line(Some(parent2), Target::Local)
+                .unwrap();
             {
                 let span3 = span_stack.enter_span("span3").unwrap();
                 {
@@ -210,8 +195,8 @@ mod tests {
                 span_stack.exit_span(span3);
             }
 
-            let (spans, collect_token, _) = span_stack.unregister_and_collect(span_line2).unwrap();
-            assert_eq!(collect_token.unwrap(), token2);
+            let (spans, parent, _) = span_stack.unregister_and_collect(span_line2).unwrap();
+            assert_eq!(parent.unwrap(), parent2);
             assert_eq!(
                 tree_str_from_raw_spans(spans),
                 r"
@@ -221,8 +206,8 @@ span3 []
             );
         }
 
-        let (spans, collect_token, _) = span_stack.unregister_and_collect(span_line1).unwrap();
-        assert_eq!(collect_token.unwrap(), token1);
+        let (spans, parent, _) = span_stack.unregister_and_collect(span_line1).unwrap();
+        assert_eq!(parent.unwrap(), parent1);
         assert_eq!(
             tree_str_from_raw_spans(spans),
             r"
@@ -236,124 +221,75 @@ span1 []
     fn span_stack_is_full() {
         let mut span_stack = LocalSpanStack::with_capacity(4);
 
-        let span_line1 = span_stack.register_span_line(None).unwrap();
-        {
-            let span_line2 = span_stack.register_span_line(None).unwrap();
-            {
-                let span_line3 = span_stack
-                    .register_span_line(Some(CollectToken {
-                        trace_id: TraceId(1234),
-                        parent_id: SpanId::default(),
-                        collect_id: 42,
-                        is_root: false,
-                        is_sampled: true,
-                    }))
-                    .unwrap();
-                {
-                    let span_line4 = span_stack.register_span_line(None).unwrap();
-                    {
-                        assert!(
-                            span_stack
-                                .register_span_line(Some(CollectToken {
-                                    trace_id: TraceId(1235),
-                                    parent_id: SpanId::default(),
-                                    collect_id: 43,
-                                    is_root: false,
-                                    is_sampled: true,
-                                }))
-                                .is_none()
-                        );
-                        assert!(span_stack.register_span_line(None).is_none());
-                    }
-                    let _ = span_stack.unregister_and_collect(span_line4).unwrap();
-                }
-                {
-                    let span_line5 = span_stack.register_span_line(None).unwrap();
-                    {
-                        assert!(
-                            span_stack
-                                .register_span_line(Some(CollectToken {
-                                    trace_id: TraceId(1236),
-                                    parent_id: SpanId::default(),
-                                    collect_id: 44,
-                                    is_root: false,
-                                    is_sampled: true,
-                                }))
-                                .is_none()
-                        );
-                        assert!(span_stack.register_span_line(None).is_none());
-                    }
-                    let _ = span_stack.unregister_and_collect(span_line5).unwrap();
-                }
-                let _ = span_stack.unregister_and_collect(span_line3).unwrap();
-            }
-            let _ = span_stack.unregister_and_collect(span_line2).unwrap();
+        let first = span_stack.register_span_line(None, Target::Local).unwrap();
+        let second = span_stack.register_span_line(None, Target::Local).unwrap();
+        let parent = SpanContext::new(TraceId(1234), SpanId::default());
+        let third = span_stack
+            .register_span_line(Some(parent), Target::Local)
+            .unwrap();
+        for id in [1235, 1236] {
+            let fourth = span_stack.register_span_line(None, Target::Local).unwrap();
+            let parent = SpanContext::new(TraceId(id), SpanId::default());
+            assert!(
+                span_stack
+                    .register_span_line(Some(parent), Target::Local)
+                    .is_none()
+            );
+            assert!(span_stack.register_span_line(None, Target::Local).is_none());
+            span_stack.unregister_and_collect(fourth).unwrap();
         }
-        let _ = span_stack.unregister_and_collect(span_line1).unwrap();
+        span_stack.unregister_and_collect(third).unwrap();
+        span_stack.unregister_and_collect(second).unwrap();
+        span_stack.unregister_and_collect(first).unwrap();
     }
 
     #[test]
-    fn current_collect_token() {
+    fn current_parent() {
         let mut span_stack = LocalSpanStack::with_capacity(16);
-        assert!(span_stack.current_collect_token().is_none());
-        let token1 = CollectToken {
-            trace_id: TraceId(1),
-            parent_id: SpanId(1),
-            collect_id: 1,
-            is_root: false,
-            is_sampled: true,
-        };
-        let span_line1 = span_stack.register_span_line(Some(token1)).unwrap();
-        assert_eq!(span_stack.current_collect_token().unwrap(), token1);
+        assert!(span_stack.current_parent().is_none());
+        let parent1 = SpanContext::new(TraceId(1), SpanId(1));
+        let span_line1 = span_stack
+            .register_span_line(Some(parent1), Target::Local)
+            .unwrap();
+        assert_eq!(span_stack.current_parent().unwrap(), parent1);
         {
-            let span_line2 = span_stack.register_span_line(None).unwrap();
-            assert!(span_stack.current_collect_token().is_none());
+            let span_line2 = span_stack.register_span_line(None, Target::Local).unwrap();
+            assert!(span_stack.current_parent().is_none());
             {
-                let token3 = CollectToken {
-                    trace_id: TraceId(3),
-                    parent_id: SpanId(3),
-                    collect_id: 3,
-                    is_root: false,
-                    is_sampled: true,
-                };
-                let span_line3 = span_stack.register_span_line(Some(token3)).unwrap();
-                assert_eq!(span_stack.current_collect_token().unwrap(), token3);
+                let parent3 = SpanContext::new(TraceId(3), SpanId(3));
+                let span_line3 = span_stack
+                    .register_span_line(Some(parent3), Target::Local)
+                    .unwrap();
+                assert_eq!(span_stack.current_parent().unwrap(), parent3);
                 let _ = span_stack.unregister_and_collect(span_line3).unwrap();
             }
-            assert!(span_stack.current_collect_token().is_none());
+            assert!(span_stack.current_parent().is_none());
             let _ = span_stack.unregister_and_collect(span_line2).unwrap();
 
-            let token4 = CollectToken {
-                trace_id: TraceId(4),
-                parent_id: SpanId(4),
-                collect_id: 4,
-                is_root: false,
-                is_sampled: true,
-            };
-            let span_line4 = span_stack.register_span_line(Some(token4)).unwrap();
-            assert_eq!(span_stack.current_collect_token().unwrap(), token4);
+            let parent4 = SpanContext::new(TraceId(4), SpanId(4));
+            let span_line4 = span_stack
+                .register_span_line(Some(parent4), Target::Local)
+                .unwrap();
+            assert_eq!(span_stack.current_parent().unwrap(), parent4);
             let _ = span_stack.unregister_and_collect(span_line4).unwrap();
         }
-        assert_eq!(span_stack.current_collect_token().unwrap(), token1);
+        assert_eq!(span_stack.current_parent().unwrap(), parent1);
         let _ = span_stack.unregister_and_collect(span_line1).unwrap();
-        assert!(span_stack.current_collect_token().is_none());
+        assert!(span_stack.current_parent().is_none());
     }
 
     #[test]
     #[should_panic]
     fn unmatched_span_line_exit_span() {
         let mut span_stack = LocalSpanStack::with_capacity(16);
-        let span_line1 = span_stack.register_span_line(None).unwrap();
+        let span_line1 = span_stack.register_span_line(None, Target::Local).unwrap();
         let span1 = span_stack.enter_span("span1").unwrap();
         {
             let span_line2 = span_stack
-                .register_span_line(Some(CollectToken {
-                    trace_id: TraceId(1234),
-                    parent_id: SpanId::default(),
-                    collect_id: 42,
-                    is_root: false,
-                    is_sampled: true,
-                }))
+                .register_span_line(
+                    Some(SpanContext::new(TraceId(1234), SpanId::default())),
+                    Target::Local,
+                )
                 .unwrap();
             span_stack.exit_span(span1);
             let _ = span_stack.unregister_and_collect(span_line2).unwrap();
@@ -365,17 +301,14 @@ span1 []
     #[should_panic]
     fn unmatched_span_line_add_properties() {
         let mut span_stack = LocalSpanStack::with_capacity(16);
-        let span_line1 = span_stack.register_span_line(None).unwrap();
+        let span_line1 = span_stack.register_span_line(None, Target::Local).unwrap();
         let span1 = span_stack.enter_span("span1").unwrap();
         {
             let span_line2 = span_stack
-                .register_span_line(Some(CollectToken {
-                    trace_id: TraceId(1234),
-                    parent_id: SpanId::default(),
-                    collect_id: 42,
-                    is_root: false,
-                    is_sampled: true,
-                }))
+                .register_span_line(
+                    Some(SpanContext::new(TraceId(1234), SpanId::default())),
+                    Target::Local,
+                )
                 .unwrap();
             span_stack.with_properties(&span1, || [("k1", "v1")]);
             let _ = span_stack.unregister_and_collect(span_line2).unwrap();
@@ -388,16 +321,13 @@ span1 []
     #[should_panic]
     fn unmatched_span_line_collect() {
         let mut span_stack = LocalSpanStack::with_capacity(16);
-        let span_line1 = span_stack.register_span_line(None).unwrap();
+        let span_line1 = span_stack.register_span_line(None, Target::Local).unwrap();
         {
             let span_line2 = span_stack
-                .register_span_line(Some(CollectToken {
-                    trace_id: TraceId(1234),
-                    parent_id: SpanId::default(),
-                    collect_id: 42,
-                    is_root: false,
-                    is_sampled: true,
-                }))
+                .register_span_line(
+                    Some(SpanContext::new(TraceId(1234), SpanId::default())),
+                    Target::Local,
+                )
                 .unwrap();
             let _ = span_stack.unregister_and_collect(span_line1).unwrap();
             let _ = span_stack.unregister_and_collect(span_line2).unwrap();
