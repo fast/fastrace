@@ -9,11 +9,14 @@ use fastrace::collector::Reporter;
 use fastrace::collector::SpanContext;
 use fastrace::collector::SpanRecord;
 use fastrace::collector::TestReporter;
+use fastrace::future::FutureExt;
 use fastrace::local::LocalCollector;
 use fastrace::local::LocalSpan;
+use fastrace::local::LocalSpans;
 use serial_test::serial;
 
 const TRACE_CAPACITY: usize = 10_240;
+const ROOT_RESERVE: usize = 3;
 
 fn root_with_room(remaining: usize) -> Span {
     let root = Span::root("root", SpanContext::random());
@@ -90,11 +93,12 @@ fn trace_limit_includes_root_events_and_local_batches() {
     drop(late);
     fastrace::flush();
     let spans = spans.lock();
-    assert_eq!(spans.len(), TRACE_CAPACITY - 1);
+    assert_eq!(spans.len(), TRACE_CAPACITY - ROOT_RESERVE);
     assert_eq!(
         spans.iter().filter(|s| s.name == "local").count(),
-        TRACE_CAPACITY - 2
+        TRACE_CAPACITY - ROOT_RESERVE - 2
     );
+    assert!(spans.iter().any(|s| s.name == "late"));
     let r = spans.iter().find(|s| s.name == "root").unwrap();
     assert_eq!(r.events.len(), 1);
     assert_eq!(r.events[0].name, "event");
@@ -105,18 +109,17 @@ fn trace_limit_includes_root_events_and_local_batches() {
 fn shared_local_batch_respects_each_roots_limit() {
     let (reporter, spans) = TestReporter::new();
     fastrace::set_reporter(reporter, Config::default());
-    let collector = LocalCollector::start();
-    for _ in 0..8 {
-        drop(LocalSpan::enter_with_local_parent("local"));
-    }
-    let local = collector.collect();
-    for remaining in [0, 3, TRACE_CAPACITY - 1] {
+    let local = local_batch(8);
+    for remaining in [0, ROOT_RESERVE, ROOT_RESERVE + 3, TRACE_CAPACITY - 1] {
         let root = root_with_room(remaining);
         root.push_child_spans(local.clone());
         drop(root);
         fastrace::flush();
         let mut records = spans.lock();
-        assert_eq!(records.len(), 1 + remaining.min(8));
+        assert_eq!(
+            records.len(),
+            1 + remaining.saturating_sub(ROOT_RESERVE).min(8)
+        );
         let root = records.iter().find(|s| s.name == "root").unwrap();
         assert_eq!(root.links.len(), TRACE_CAPACITY - 1 - remaining);
         records.clear();
@@ -155,41 +158,41 @@ fn open_roots_do_not_reserve_queue_capacity() {
 }
 
 struct Gate {
-    arrived: mpsc::Sender<()>,
+    batches: mpsc::Sender<Vec<SpanRecord>>,
     release: mpsc::Receiver<()>,
-    names: mpsc::Sender<String>,
 }
 
 impl Reporter for Gate {
     fn report(&mut self, spans: Vec<SpanRecord>) {
-        for span in spans {
-            if span.name == "gate" {
-                self.arrived.send(()).unwrap();
-                self.release.recv_timeout(Duration::from_secs(15)).unwrap();
-            } else {
-                self.names.send(span.name.into_owned()).unwrap();
-            }
+        if spans.is_empty() {
+            return;
+        }
+        let blocked = spans[0].name == "gate";
+        self.batches.send(spans).unwrap();
+        if blocked {
+            self.release.recv_timeout(Duration::from_secs(15)).unwrap();
         }
     }
+}
+
+fn gated_reporter() -> (mpsc::Receiver<Vec<SpanRecord>>, mpsc::Sender<()>) {
+    let (batches, received) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    fastrace::set_reporter(
+        Gate { batches, release },
+        Config::default().report_interval(Duration::from_secs(60)),
+    );
+    fastrace::flush();
+    (received, resume)
 }
 
 #[test]
 #[serial]
 fn full_queues_discard_batches_without_replay() {
-    let (arrived, ready) = mpsc::channel();
-    let (resume, release) = mpsc::channel();
-    let (names, received) = mpsc::channel();
-    fastrace::set_reporter(
-        Gate {
-            arrived,
-            release,
-            names,
-        },
-        Config::default(),
-    );
+    let (received, resume) = gated_reporter();
     drop(Span::root("gate", SpanContext::random()));
     let flush = thread::spawn(fastrace::flush);
-    ready.recv_timeout(Duration::from_secs(15)).unwrap();
+    received.recv_timeout(Duration::from_secs(15)).unwrap();
     let root = Span::root("admitted", SpanContext::random());
     drop(Span::enter_with_parent("buffered", &root));
     let late = Span::enter_with_parent("late", &root);
@@ -205,14 +208,15 @@ fn full_queues_discard_batches_without_replay() {
     resume.send(()).unwrap();
     flush.join().unwrap();
     fastrace::flush();
-    let burst: Vec<_> = received.try_iter().collect();
-    assert!((1..20_000).contains(&burst.len()));
-    assert!(burst.iter().all(|s| s == "burst"));
+    let burst: Vec<_> = received.try_iter().flatten().collect();
+    assert_eq!(burst.len(), TRACE_CAPACITY);
+    assert!(burst.iter().all(|s| s.name == "burst"));
     check_unrecorded_context(rejected);
     drop(late);
     drop(Span::root("recovered", SpanContext::random()));
     fastrace::flush();
-    assert_eq!(received.try_iter().collect::<Vec<_>>(), ["recovered"]);
+    let names: Vec<_> = received.try_iter().flatten().map(|s| s.name).collect();
+    assert_eq!(names, ["recovered"]);
 }
 
 #[test]
@@ -546,7 +550,7 @@ fn root_events_keep_their_order_while_parents_finish() {
 fn mixed_children_keep_their_local_ancestors() {
     let (reporter, spans) = TestReporter::new();
     fastrace::set_reporter(reporter, Config::default());
-    let root = root_with_room(3);
+    let root = root_with_room(ROOT_RESERVE + 3);
     let guard = root.set_local_parent();
     let outer = LocalSpan::enter_with_local_parent("outer");
     let inner = LocalSpan::enter_with_local_parent("inner");
@@ -575,7 +579,7 @@ fn mixed_children_keep_their_local_ancestors() {
 fn concurrent_children_reserve_their_late_parent_once() {
     let (reporter, spans) = TestReporter::new();
     fastrace::set_reporter(reporter, Config::default());
-    let root = root_with_room(4);
+    let root = root_with_room(ROOT_RESERVE + 4);
     let parent = Span::enter_with_parent("parent", &root);
     let barrier = std::sync::Barrier::new(8);
     thread::scope(|scope| {
@@ -638,19 +642,12 @@ fn check_unrecorded_context(root: Span) {
     assert_eq!(SpanContext::current_local_parent(), Some(parent));
 }
 
-fn hold_large_traces(count: usize) -> Vec<Span> {
+fn local_batch(count: usize) -> LocalSpans {
     let collector = LocalCollector::start();
-    for _ in 0..TRACE_CAPACITY - 1 {
-        drop(LocalSpan::enter_with_local_parent("held"));
-    }
-    let batch = collector.collect();
-    let mut active = Vec::with_capacity(count);
     for _ in 0..count {
-        let root = Span::root("long", SpanContext::random());
-        root.push_child_spans(batch.clone());
-        active.push(root);
+        drop(LocalSpan::enter_with_local_parent("local"));
     }
-    active
+    collector.collect()
 }
 
 #[test]
@@ -658,85 +655,122 @@ fn hold_large_traces(count: usize) -> Vec<Span> {
 fn long_traces_leave_room_for_short_requests() {
     let (reporter, spans) = TestReporter::new();
     fastrace::set_reporter(reporter, Config::default());
-    let active = hold_large_traces(17);
-    let request = Span::root("request", SpanContext::random());
-    let handler = Span::enter_with_parent("handler", &request);
-    for _ in 0..20 {
-        drop(Span::enter_with_parent("query", &handler));
+    for (count, size) in [(16, TRACE_CAPACITY), (9_600, 40)] {
+        let batch = local_batch(size);
+        let mut active = Vec::with_capacity(count);
+        for _ in 0..count {
+            let root = Span::root("long", SpanContext::random());
+            root.push_child_spans(batch.clone());
+            active.push(root);
+        }
+        let request = Span::root("request", SpanContext::random());
+        let handler = Span::enter_with_parent("handler", &request);
+        for _ in 0..100 {
+            drop(Span::enter_with_parent("query", &handler));
+        }
+        drop(handler);
+        request.add_property(|| ("status", "200"));
+        drop(request);
+        fastrace::flush();
+        for root in active {
+            root.cancel();
+        }
+        let mut records = spans.lock();
+        assert_eq!(records.len(), 102);
+        let request = records.iter().find(|s| s.name == "request").unwrap();
+        assert_eq!(request.properties, [("status".into(), "200".into())]);
+        let handler = records.iter().find(|s| s.name == "handler").unwrap();
+        assert_eq!(handler.parent_id, request.span_id);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|s| s.parent_id == handler.span_id)
+                .count(),
+            100
+        );
+        records.clear();
     }
-    drop(handler);
-    request.add_property(|| ("status", "200"));
-    drop(request);
-    fastrace::flush();
-    for root in active {
-        root.cancel();
-    }
-    let records = spans.lock();
-    assert_eq!(records.len(), 22);
-    let request = records.iter().find(|s| s.name == "request").unwrap();
-    assert_eq!(request.properties, [("status".into(), "200".into())]);
-    let handler = records.iter().find(|s| s.name == "handler").unwrap();
-    assert_eq!(handler.parent_id, request.span_id);
-    assert_eq!(
-        records
-            .iter()
-            .filter(|s| s.parent_id == handler.span_id)
-            .count(),
-        20
-    );
 }
 
 #[test]
 #[serial]
-fn local_batches_use_remaining_budget() {
+fn full_local_and_async_traces_keep_root_status() {
     let (reporter, spans) = TestReporter::new();
-    fastrace::set_reporter(
-        reporter,
-        Config::default().report_interval(Duration::from_secs(60)),
-    );
-    fastrace::flush();
-    const BLOCK_SIZE: usize = 16;
-    let mut active = hold_large_traces(BLOCK_SIZE);
-    let collector = LocalCollector::start();
-    for _ in 0..(2 * BLOCK_SIZE + 1) {
-        drop(LocalSpan::enter_with_local_parent("shared"));
-    }
-    let shared = collector.collect();
-    for _ in 1..(TRACE_CAPACITY / BLOCK_SIZE) {
-        let mid = Span::root("mid", SpanContext::random());
-        mid.push_child_spans(shared.clone());
-        active.push(mid);
-    }
-    let root = Span::root("root", SpanContext::random());
-    root.push_child_spans(shared.clone());
-    drop(root);
-    let root = Span::root("root", SpanContext::random());
-    drop(Span::enter_with_parent("first", &root));
-    {
-        let _guard = root.set_local_parent();
-        for _ in 0..=BLOCK_SIZE {
-            drop(LocalSpan::enter_with_local_parent("local"));
+    fastrace::set_reporter(reporter, Config::default());
+    for local in [true, false] {
+        let root = Span::root("root", SpanContext::random());
+        root.add_event(Event::new("start"));
+        if local {
+            let _guard = root.set_local_parent();
+            for _ in 0..11_000 {
+                drop(LocalSpan::enter_with_local_parent("child"));
+            }
+        } else {
+            for _ in 0..11_000 {
+                let span = Span::enter_with_parent("child", &root);
+                pollster::block_on(async {}.in_span(span));
+            }
         }
+        root.add_property(|| ("status", "500"));
+        root.add_event(Event::new("failed"));
+        let link = SpanContext::random();
+        root.add_link(link);
+        drop(root);
+        fastrace::flush();
+        let mut records = spans.lock();
+        assert_eq!(records.len(), TRACE_CAPACITY - 4);
+        let root = records.iter().find(|s| s.name == "root").unwrap();
+        assert_eq!(root.properties, [("status".into(), "500".into())]);
+        assert_eq!(root.events[0].name, "start");
+        assert_eq!(root.events[1].name, "failed");
+        assert_eq!(root.links, [link]);
+        records.clear();
     }
-    drop(root);
-    fastrace::flush();
-    let mut records = spans.lock();
-    assert_eq!(
-        records.iter().filter(|s| s.name == "shared").count(),
-        2 * BLOCK_SIZE
-    );
-    assert_eq!(
-        records.iter().filter(|s| s.name == "local").count(),
-        BLOCK_SIZE - 1
-    );
-    records.clear();
-    drop(records);
-    for root in active {
-        root.cancel();
+}
+
+#[test]
+#[serial]
+fn large_batches_wake_the_reporter_before_the_interval() {
+    let (received, _resume) = gated_reporter();
+    let batch = local_batch(200);
+    for _ in 0..2 {
+        for _ in 0..400 {
+            let root = Span::root("request", SpanContext::random());
+            root.push_child_spans(batch.clone());
+        }
+        let first = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        fastrace::flush();
+        assert_eq!(
+            first.len() + received.try_iter().flatten().count(),
+            400 * 201
+        );
     }
-    let root = Span::root("root", SpanContext::random());
-    root.push_child_spans(shared);
-    drop(root);
+}
+
+#[test]
+#[serial]
+fn blocked_reporter_bounds_queued_entries() {
+    let (received, resume) = gated_reporter();
+    drop(Span::root("gate", SpanContext::random()));
+    let flush = thread::spawn(fastrace::flush);
+    received.recv_timeout(Duration::from_secs(15)).unwrap();
+    let batch = local_batch(1023);
+    for _ in 0..512 {
+        let root = Span::root("request", SpanContext::random());
+        root.push_child_spans(batch.clone());
+    }
+    resume.send(()).unwrap();
+    flush.join().unwrap();
     fastrace::flush();
-    assert_eq!(spans.lock().len(), 2 * BLOCK_SIZE + 2);
+    let mut records = 0;
+    let mut roots = 0;
+    for batch in received.try_iter() {
+        records += batch.len();
+        roots += batch.iter().filter(|s| s.name == "request").count();
+    }
+    assert_eq!(records, TRACE_CAPACITY * 16);
+    assert_eq!(records, roots * 1024);
+    drop(Span::root("recovered", SpanContext::random()));
+    fastrace::flush();
+    assert_eq!(received.try_iter().flatten().count(), 1);
 }

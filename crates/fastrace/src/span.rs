@@ -16,6 +16,7 @@ use crate::collector::SpanContext;
 use crate::collector::SpanId;
 use crate::collector::SpanSet;
 use crate::collector::TraceId;
+use crate::collector::trace::Charge;
 use crate::collector::trace::Trace;
 use crate::local::LocalCollector;
 use crate::local::LocalSpans;
@@ -531,7 +532,12 @@ impl Span {
         };
         let mut item = RawSpan::begin_with(SpanId::next_id(), None, Instant::now(), name, kind);
         init(&mut item);
-        trace.push(inner.id, item, inner.is_root);
+        let charge = if inner.is_root {
+            Charge::RootItem
+        } else {
+            Charge::Child
+        };
+        trace.push(inner.id, item, charge);
     }
 
     #[inline]
@@ -676,16 +682,17 @@ impl Drop for Span {
                 links,
                 parent_id: None,
                 end_instant: Instant::now(),
-                raw_kind: if reserved.into_inner() {
-                    RawKind::Parent
-                } else {
-                    RawKind::Span
-                },
+                raw_kind: RawKind::Span,
             };
             if is_root {
                 trace.finish(parent_id, raw_span);
             } else {
-                trace.push(parent_id, raw_span, false);
+                let charge = if reserved.into_inner() {
+                    Charge::Reserved
+                } else {
+                    Charge::Child
+                };
+                trace.push(parent_id, raw_span, charge);
             }
         }
     }

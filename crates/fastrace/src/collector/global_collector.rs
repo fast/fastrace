@@ -107,7 +107,7 @@ impl GlobalCollector {
             receivers.push(receiver);
             Shard {
                 sender,
-                queued: AtomicUsize::new(0),
+                queued_blocks: AtomicUsize::new(0),
             }
         });
         *global = Some(Self {
@@ -144,35 +144,28 @@ impl GlobalCollector {
 
     fn collect(&mut self) -> Vec<SpanRecord> {
         let pipeline = PIPELINE.get().unwrap();
+        let mut size = 0;
         for (shard, receiver) in pipeline.shards.iter().zip(&mut self.receivers) {
-            let before = self.pending.len();
-            let available = shard.queued.load(Ordering::Relaxed).min(SHARD_CAPACITY);
-            for _ in 0..available {
-                let Ok(batch) = receiver.try_recv() else {
-                    break;
-                };
+            let mut received = 0;
+            while let Ok(batch) = receiver.try_recv() {
+                received += batch.blocks();
+                size += batch.count;
                 self.pending.push(batch);
             }
-            let received = self.pending.len() - before;
             if received != 0 {
-                shard.queued.fetch_sub(received, Ordering::Relaxed);
+                shard.queued_blocks.fetch_sub(received, Ordering::Relaxed);
             }
         }
 
-        let size = self
-            .pending
-            .iter()
-            .map(|b| b.children.count + usize::from(b.is_root))
-            .sum();
         let mut records = Records::new(size);
         let mut late = Vec::new();
-        for mut batch in self.pending.drain(..) {
+        for batch in self.pending.drain(..) {
             if !batch.is_root {
                 late.push(batch);
                 continue;
             }
             let start = records.spans.len();
-            for (spans, parent) in batch.children.entries.drain(..) {
+            for (spans, parent) in batch.children {
                 records.append(spans, batch.trace_id, parent);
             }
             records.append(batch.spans, batch.trace_id, batch.parent_id);
@@ -260,7 +253,7 @@ impl Records {
 
     fn push(&mut self, span: RawSpan, trace_id: TraceId, parent_id: SpanId) {
         match span.raw_kind {
-            RawKind::Span | RawKind::Parent => {
+            RawKind::Span => {
                 let begin_time_unix_ns = span.begin_instant.as_unix_nanos(&self.anchor);
                 let end_time_unix_ns = span.end_instant.as_unix_nanos(&self.anchor);
                 self.spans.push(SpanRecord {
