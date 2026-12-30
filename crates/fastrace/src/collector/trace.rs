@@ -21,6 +21,7 @@ use crate::local::raw_span::RawSpan;
 
 pub const SHARDS: usize = 8;
 pub const SHARD_CAPACITY: usize = DEFAULT_CAPACITY / SHARDS;
+const MAX_CHILD_ENTRIES: usize = DEFAULT_CAPACITY - 1;
 const BLOCK_SIZE: usize = 16;
 static AVAILABLE_BLOCKS: AtomicUsize = AtomicUsize::new(DEFAULT_CAPACITY);
 
@@ -180,7 +181,6 @@ impl Drop for Children {
 pub struct Trace {
     trace_id: TraceId,
     shard: &'static Shard,
-    limit: usize,
     state: AssertUnwindSafe<Mutex<State>>,
 }
 
@@ -191,9 +191,9 @@ enum State {
 }
 
 impl State {
-    fn claim(&mut self, n: usize, limit: usize) -> usize {
+    fn claim(&mut self, n: usize) -> usize {
         match self {
-            State::Open(children, _) => children.charge(n.min(limit - children.count)),
+            State::Open(children, _) => children.charge(n.min(MAX_CHILD_ENTRIES - children.count)),
             State::Finished(remaining) => {
                 let granted = n.min(*remaining);
                 *remaining -= granted;
@@ -207,7 +207,6 @@ impl State {
 impl Trace {
     pub fn start(trace_id: TraceId, id: SpanId) -> Option<Arc<Self>> {
         let pipeline = PIPELINE.get()?;
-        let limit = pipeline.limit.load(Ordering::Relaxed).checked_sub(1)?;
         let start = ((id.0 >> 32) ^ (id.0 >> 6)) as usize % SHARDS;
         for offset in 0..SHARDS {
             let shard = &pipeline.shards[(start + offset) % SHARDS];
@@ -215,7 +214,6 @@ impl Trace {
                 return Some(Arc::new(Self {
                     trace_id,
                     shard,
-                    limit,
                     state: AssertUnwindSafe(Mutex::new(State::Open(Children::new(), 0))),
                 }));
             }
@@ -228,7 +226,7 @@ impl Trace {
         if reserved.load(Ordering::Relaxed) {
             return true;
         }
-        if state.claim(1, self.limit) == 0 {
+        if state.claim(1) == 0 {
             return false;
         }
         reserved.store(true, Ordering::Relaxed);
@@ -236,7 +234,7 @@ impl Trace {
     }
 
     pub fn reserve_local(&self, n: usize) -> usize {
-        self.state.lock().claim(n, self.limit)
+        self.state.lock().claim(n)
     }
 
     pub fn cancel(&self) {
@@ -256,7 +254,7 @@ impl Trace {
                 *state = State::Canceled;
                 return;
             };
-            *state = State::Finished(self.limit - children.count);
+            *state = State::Finished(MAX_CHILD_ENTRIES - children.count);
             shard.send(
                 slot,
                 Batch {
@@ -276,7 +274,7 @@ impl Trace {
         match &mut *state {
             State::Open(children, next_leaf) => {
                 if span.raw_kind != RawKind::Parent {
-                    if children.count >= self.limit || children.charge(1) == 0 {
+                    if children.count >= MAX_CHILD_ENTRIES || children.charge(1) == 0 {
                         if root_item {
                             children.replace_leaf(next_leaf, span, parent_id);
                         }
@@ -286,7 +284,7 @@ impl Trace {
                 }
                 if children.entries.capacity() == 0 {
                     let size = LAST_BATCH_SIZE.try_with(Cell::take).unwrap_or_default();
-                    children.entries.reserve_exact(size.clamp(1, self.limit));
+                    children.entries.reserve_exact(size.max(1));
                 }
                 children.entries.push((SpanSet::Span(span), parent_id));
             }
@@ -302,7 +300,7 @@ impl Trace {
         let mut state = self.state.lock();
         match &mut *state {
             State::Open(children, next_leaf) => {
-                if let Some(spans) = children.take(spans, self.limit, reserved) {
+                if let Some(spans) = children.take(spans, MAX_CHILD_ENTRIES, reserved) {
                     *next_leaf = 0;
                     children.entries.push((spans, parent_id));
                 }

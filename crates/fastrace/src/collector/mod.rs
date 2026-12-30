@@ -74,7 +74,6 @@ pub struct CollectToken {
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct Config {
     pub(crate) report_interval: Duration,
-    pub(crate) max_entries_per_trace: Option<usize>,
 }
 
 impl Config {
@@ -94,10 +93,7 @@ impl Config {
     /// fastrace::set_reporter(fastrace::collector::ConsoleReporter, config);
     /// ```
     pub fn report_interval(self, report_interval: Duration) -> Self {
-        Self {
-            report_interval,
-            ..self
-        }
+        Self { report_interval }
     }
 
     /// Configures whether to hold spans before the root span finishes.
@@ -113,13 +109,6 @@ impl Config {
         self
     }
 
-    pub fn max_entries_per_trace(self, max_entries_per_trace: Option<usize>) -> Self {
-        Self {
-            max_entries_per_trace,
-            ..self
-        }
-    }
-
     /// Configures whether to report spans before the root span finishes.
     #[deprecated(since = "0.7.10", note = "This method is now a no-op.")]
     pub fn report_before_root_finish(self, _report_before_root_finish: bool) -> Self {
@@ -131,7 +120,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             report_interval: Duration::from_secs(1),
-            max_entries_per_trace: Some(DEFAULT_CAPACITY),
         }
     }
 }

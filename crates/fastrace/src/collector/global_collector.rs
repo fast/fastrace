@@ -39,7 +39,6 @@ pub enum Signal {
 pub struct Pipeline {
     pub signal: mpsc::SyncSender<Signal>,
     pub shards: [Shard; SHARDS],
-    pub limit: AtomicUsize,
 }
 
 /// Sets the reporter and its configuration for the current application.
@@ -94,12 +93,10 @@ struct GlobalCollector {
 impl GlobalCollector {
     fn start(reporter: impl Reporter, config: Config) {
         let mut global = GLOBAL_COLLECTOR.lock();
-        let limit = config.max_entries_per_trace.unwrap_or(usize::MAX);
         if let Some(collector) = global.as_mut() {
             collector.reporter = Box::new(reporter);
             collector.config = config;
             let pipeline = PIPELINE.get().unwrap();
-            pipeline.limit.store(limit, Ordering::Relaxed);
             let _ = pipeline.signal.try_send(Signal::Wake);
             return;
         }
@@ -119,15 +116,7 @@ impl GlobalCollector {
             receivers,
             pending: Vec::new(),
         });
-        assert!(
-            PIPELINE
-                .set(Pipeline {
-                    signal,
-                    shards,
-                    limit: AtomicUsize::new(limit),
-                })
-                .is_ok()
-        );
+        assert!(PIPELINE.set(Pipeline { signal, shards }).is_ok());
 
         #[cfg(not(target_family = "wasm"))]
         std::thread::Builder::new()
