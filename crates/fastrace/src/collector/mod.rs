@@ -4,21 +4,17 @@
 
 #![cfg_attr(test, allow(dead_code))]
 
-pub(crate) mod command;
 mod console_reporter;
 pub(crate) mod global_collector;
 pub(crate) mod id;
 mod test_reporter;
+pub(crate) mod trace;
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub use console_reporter::ConsoleReporter;
-#[cfg(not(test))]
-pub(crate) use global_collector::GlobalCollect;
-#[cfg(test)]
-pub(crate) use global_collector::MockGlobalCollect;
 pub use global_collector::Reporter;
 pub use id::SpanContext;
 pub use id::SpanId;
@@ -30,8 +26,7 @@ pub use test_reporter::TestReporter;
 use crate::local::local_collector::LocalSpansInner;
 use crate::local::raw_span::RawSpan;
 
-#[cfg(test)]
-pub(crate) type GlobalCollect = Arc<MockGlobalCollect>;
+pub(crate) const DEFAULT_CAPACITY: usize = 10_240;
 
 #[doc(hidden)]
 #[derive(Debug)]

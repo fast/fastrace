@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 use std::fmt;
-use std::rc::Rc;
 use std::str::FromStr;
 
 use crate::Span;
@@ -214,14 +213,7 @@ impl SpanContext {
 
         #[cfg(feature = "enable")]
         {
-            let inner = span.inner.as_ref()?;
-            let collect_token = inner.issue_collect_token();
-
-            Some(Self {
-                trace_id: collect_token.trace_id,
-                span_id: collect_token.parent_id,
-                sampled: collect_token.is_sampled,
-            })
+            Some(span.inner.as_ref()?.context())
         }
     }
 
@@ -246,16 +238,9 @@ impl SpanContext {
 
         #[cfg(feature = "enable")]
         {
-            let stack = LOCAL_SPAN_STACK.try_with(Rc::clone).ok()?;
-
-            let mut stack = stack.borrow_mut();
-            let collect_token = stack.current_collect_token()?;
-
-            Some(Self {
-                trace_id: collect_token.trace_id,
-                span_id: collect_token.parent_id,
-                sampled: collect_token.is_sampled,
-            })
+            LOCAL_SPAN_STACK
+                .try_with(|stack| stack.borrow().current_parent())
+                .ok()?
         }
     }
 

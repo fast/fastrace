@@ -60,13 +60,13 @@ mod spsc {
     }
 
     #[divan::bench(args = [1, 10, 100, 1000, 10000])]
-    fn fastrace(bencher: Bencher, len: usize) {
+    fn asyncband(bencher: Bencher, len: usize) {
         bencher
-            .with_inputs(|| fastrace::util::spsc::bounded(10240))
-            .bench_values(|(mut tx, mut rx)| {
+            .with_inputs(|| asyncband::mpsc::bounded(10240))
+            .bench_values(|(tx, mut rx)| {
                 std::thread::spawn(move || {
                     for i in 0..len {
-                        tx.send(i);
+                        tx.try_send(i).unwrap();
                     }
                 });
 
@@ -115,12 +115,12 @@ mod spsc_send_only {
     }
 
     #[divan::bench(args = [1, 10, 100, 1000, 10000])]
-    fn fastrace(bencher: Bencher, len: usize) {
+    fn asyncband(bencher: Bencher, len: usize) {
         bencher
-            .with_inputs(|| fastrace::util::spsc::bounded(10240))
-            .bench_values(|(mut tx, _rx)| {
+            .with_inputs(|| asyncband::mpsc::bounded(10240))
+            .bench_values(|(tx, _rx)| {
                 for i in 0..len {
-                    tx.send(i);
+                    tx.try_send(i).unwrap();
                 }
             });
     }

@@ -273,9 +273,9 @@ impl Drop for LocalSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collector::CollectToken;
     use crate::collector::SpanId;
     use crate::local::LocalCollector;
+    use crate::local::local_span_line::Target;
     use crate::prelude::TraceId;
     use crate::util::tree::tree_str_from_raw_spans;
 
@@ -283,14 +283,8 @@ mod tests {
     fn local_span_basic() {
         let stack = Rc::new(RefCell::new(LocalSpanStack::with_capacity(16)));
 
-        let token = CollectToken {
-            trace_id: TraceId(1234),
-            parent_id: SpanId::default(),
-            collect_id: 42,
-            is_root: false,
-            is_sampled: true,
-        };
-        let collector = LocalCollector::new(Some(token), stack.clone());
+        let context = SpanContext::new(TraceId(1234), SpanId::default());
+        let collector = LocalCollector::new(Some(context), Target::Local, stack.clone());
 
         {
             let _g = LocalSpan::enter_with_stack("span1", stack.clone());
@@ -300,8 +294,8 @@ mod tests {
             }
         }
 
-        let (spans, collect_token) = collector.collect_spans_and_token();
-        assert_eq!(collect_token.unwrap(), token);
+        let (spans, collected, _) = collector.finish();
+        assert_eq!(collected.unwrap(), context);
         assert_eq!(
             tree_str_from_raw_spans(spans.spans),
             r#"
@@ -321,14 +315,8 @@ span1 []
     fn drop_out_of_order() {
         let stack = Rc::new(RefCell::new(LocalSpanStack::with_capacity(16)));
 
-        let token = CollectToken {
-            trace_id: TraceId(1234),
-            parent_id: SpanId::default(),
-            collect_id: 42,
-            is_root: false,
-            is_sampled: true,
-        };
-        let collector = LocalCollector::new(Some(token), stack.clone());
+        let context = SpanContext::new(TraceId(1234), SpanId::default());
+        let collector = LocalCollector::new(Some(context), Target::Local, stack.clone());
 
         {
             let span1 = LocalSpan::enter_with_stack("span1", stack.clone());
@@ -340,6 +328,6 @@ span1 []
             }
         }
 
-        let _ = collector.collect_spans_and_token();
+        let _ = collector.finish();
     }
 }

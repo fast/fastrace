@@ -5,24 +5,28 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fastant::Instant;
 
 use crate::Event;
-use crate::collector::CollectToken;
-use crate::collector::GlobalCollect;
 use crate::collector::SpanContext;
 use crate::collector::SpanId;
 use crate::collector::SpanSet;
-use crate::collector::global_collector::NOT_SAMPLED_COLLECT_ID;
+use crate::collector::TraceId;
+use crate::collector::trace::Charge;
+use crate::collector::trace::Trace;
 use crate::local::LocalCollector;
 use crate::local::LocalSpans;
 use crate::local::local_collector::LocalSpansInner;
+use crate::local::local_span_line::Target;
 use crate::local::local_span_stack::LOCAL_SPAN_STACK;
 use crate::local::local_span_stack::LocalSpanStack;
 use crate::local::raw_span::RawKind;
 use crate::local::raw_span::RawSpan;
+use crate::util::Properties;
 
 /// A thread-safe span.
 #[must_use]
@@ -33,11 +37,17 @@ pub struct Span {
 }
 
 pub(crate) struct SpanInner {
-    pub(crate) raw_span: RawSpan,
-    collect_token: CollectToken,
-    // If the span is not a root span, this field will be `None`.
-    collect_id: Option<usize>,
-    collect: GlobalCollect,
+    trace_id: TraceId,
+    id: SpanId,
+    parent_id: SpanId,
+    begin_instant: Instant,
+    name: Cow<'static, str>,
+    properties: Properties,
+    links: Vec<SpanContext>,
+    is_root: bool,
+    reserved: AtomicBool,
+    is_sampled: bool,
+    trace: Option<Arc<Trace>>,
 }
 
 impl fmt::Debug for Span {
@@ -85,21 +95,13 @@ impl Span {
 
         #[cfg(feature = "enable")]
         {
-            let collect_id = if parent.sampled {
-                current_collect().start_collect()
+            let id = SpanId::next_id();
+            let trace = if parent.sampled {
+                Trace::start(parent.trace_id, id)
             } else {
-                NOT_SAMPLED_COLLECT_ID
+                None
             };
-
-            let token = CollectToken {
-                trace_id: parent.trace_id,
-                parent_id: parent.span_id,
-                collect_id,
-                is_root: true,
-                is_sampled: parent.sampled,
-            };
-
-            Self::new(token, name, Some(collect_id))
+            Self::new(id, parent, true, name, trace)
         }
     }
 
@@ -113,7 +115,7 @@ impl Span {
     /// let root = Span::root("root", SpanContext::random());
     ///
     /// let child = Span::enter_with_parent("child", &root);
-    #[inline]
+    #[inline(always)]
     pub fn enter_with_parent(name: impl Into<Cow<'static, str>>, parent: &Span) -> Self {
         #[cfg(not(feature = "enable"))]
         {
@@ -123,7 +125,13 @@ impl Span {
         #[cfg(feature = "enable")]
         {
             match &parent.inner {
-                Some(inner) => Self::new(inner.issue_collect_token(), name, None),
+                Some(inner) => Self::new(
+                    SpanId::next_id(),
+                    inner.context(),
+                    false,
+                    name,
+                    inner.for_children().cloned(),
+                ),
                 None => Span::noop(),
             }
         }
@@ -179,12 +187,7 @@ impl Span {
                 return Self::noop();
             };
 
-            let mut span = Self::new(
-                main.inner.as_ref().unwrap().issue_collect_token(),
-                name,
-                None,
-            );
-
+            let mut span = Self::enter_with_parent(name, main);
             for link in links {
                 span = span.with_link(link);
             }
@@ -299,7 +302,9 @@ impl Span {
         F: FnOnce() -> I,
     {
         #[cfg(feature = "enable")]
-        if let Some(inner) = self.inner.as_mut() {
+        if let Some(inner) = self.inner.as_mut()
+            && inner.trace.is_some()
+        {
             inner.add_properties(properties);
         }
         self
@@ -348,13 +353,10 @@ impl Span {
         F: FnOnce() -> I,
     {
         #[cfg(feature = "enable")]
-        {
-            let mut span = Span::enter_with_parent("", self).with_properties(properties);
-            if let Some(mut inner) = span.inner.take() {
-                inner.raw_span.raw_kind = RawKind::Properties;
-                inner.submit_spans();
-            }
-        }
+        self.add_item(RawKind::Properties, "".into(), |span| {
+            span.properties
+                .extend(properties().into_iter().map(|(k, v)| (k.into(), v.into())));
+        });
     }
 
     /// Adds an event to the `Span`.
@@ -371,14 +373,9 @@ impl Span {
     #[inline]
     pub fn add_event(&self, event: Event) {
         #[cfg(feature = "enable")]
-        {
-            let mut span = Span::enter_with_parent(event.name, self);
-            if let Some(mut inner) = span.inner.take() {
-                inner.raw_span.raw_kind = RawKind::Event;
-                inner.raw_span.properties = event.properties;
-                inner.submit_spans();
-            }
-        }
+        self.add_item(RawKind::Event, event.name, |span| {
+            span.properties = event.properties
+        });
     }
 
     /// Adds a link to another span context and returns the modified `Span`.
@@ -400,7 +397,9 @@ impl Span {
     #[inline]
     pub fn with_link(mut self, link: SpanContext) -> Self {
         #[cfg(feature = "enable")]
-        if let Some(inner) = self.inner.as_mut() {
+        if let Some(inner) = self.inner.as_mut()
+            && inner.trace.is_some()
+        {
             inner.add_link(link);
         }
         self
@@ -423,14 +422,7 @@ impl Span {
     #[inline]
     pub fn add_link(&self, link: SpanContext) {
         #[cfg(feature = "enable")]
-        {
-            let mut span = Span::enter_with_parent("", self);
-            if let Some(mut inner) = span.inner.take() {
-                inner.raw_span.raw_kind = RawKind::Link;
-                inner.raw_span.links.push(link);
-                inner.submit_spans();
-            }
-        }
+        self.add_item(RawKind::Link, "".into(), |span| span.links.push(link));
     }
 
     /// Attach a collection of [`LocalSpan`] instances as child spans to the current span.
@@ -493,7 +485,7 @@ impl Span {
     pub fn elapsed(&self) -> Option<Duration> {
         #[cfg(feature = "enable")]
         if let Some(inner) = self.inner.as_ref() {
-            return Some(inner.raw_span.begin_instant.elapsed());
+            return Some(inner.begin_instant.elapsed());
         }
 
         None
@@ -505,12 +497,6 @@ impl Span {
     /// you can dismiss all traces finishes within the 99th percentile.
     ///
     /// # Note
-    ///
-    /// Trace cancellation is best-effort. Spans are held until the root span finishes, so calling
-    /// `cancel()` on the root span will discard spans already collected (and those collected until
-    /// the root span is dropped). Spans submitted after the root span finishes may still be
-    /// reported because there is no longer an active collector to associate them with the
-    /// cancelled trace.
     ///
     /// This method only dismisses the entire trace when called on the root span.
     /// If called on a non-root span, it will do nothing.
@@ -528,9 +514,10 @@ impl Span {
     pub fn cancel(&self) {
         #[cfg(feature = "enable")]
         if let Some(inner) = &self.inner
-            && let Some(collect_id) = inner.collect_id
+            && inner.is_root
+            && let Some(trace) = &inner.trace
         {
-            inner.collect.cancel_collect(collect_id);
+            trace.cancel();
         }
     }
 }
@@ -538,22 +525,42 @@ impl Span {
 #[cfg(feature = "enable")]
 impl Span {
     #[inline]
-    fn new(
-        collect_token: CollectToken,
-        name: impl Into<Cow<'static, str>>,
-        collect_id: Option<usize>,
-    ) -> Self {
-        let span_id = SpanId::next_id();
-        let begin_instant = Instant::now();
-        let raw_span = RawSpan::begin_with(span_id, None, begin_instant, name, RawKind::Span);
-        let collect = current_collect();
+    fn add_item(&self, kind: RawKind, name: Cow<'static, str>, init: impl FnOnce(&mut RawSpan)) {
+        let Some(inner) = &self.inner else { return };
+        let Some(trace) = inner.for_children() else {
+            return;
+        };
+        let mut item = RawSpan::begin_with(SpanId::next_id(), None, Instant::now(), name, kind);
+        init(&mut item);
+        let charge = if inner.is_root {
+            Charge::RootItem
+        } else {
+            Charge::Child
+        };
+        trace.push(inner.id, item, charge);
+    }
 
+    #[inline]
+    fn new(
+        span_id: SpanId,
+        parent: SpanContext,
+        is_root: bool,
+        name: impl Into<Cow<'static, str>>,
+        trace: Option<Arc<Trace>>,
+    ) -> Self {
         Self {
             inner: Some(SpanInner {
-                raw_span,
-                collect_token,
-                collect_id,
-                collect,
+                trace_id: parent.trace_id,
+                id: span_id,
+                parent_id: parent.span_id,
+                begin_instant: Instant::now(),
+                name: name.into(),
+                properties: Vec::new(),
+                links: Vec::new(),
+                is_root,
+                reserved: AtomicBool::new(false),
+                is_sampled: parent.sampled,
+                trace,
             }),
         }
     }
@@ -562,10 +569,13 @@ impl Span {
         name: impl Into<Cow<'static, str>>,
         stack: &mut LocalSpanStack,
     ) -> Self {
-        match stack.current_collect_token() {
-            Some(token) => Span::new(token, name, None),
-            None => Self::noop(),
-        }
+        let Some(line) = stack.current_span_line() else {
+            return Self::noop();
+        };
+        let Some(parent) = line.current_parent() else {
+            return Self::noop();
+        };
+        Span::new(SpanId::next_id(), parent, false, name, line.for_children())
     }
 
     pub(crate) fn attach_into_stack(
@@ -581,6 +591,18 @@ impl Span {
 
 #[cfg(feature = "enable")]
 impl SpanInner {
+    #[inline(always)]
+    fn for_children(&self) -> Option<&Arc<Trace>> {
+        let trace = self.trace.as_ref()?;
+        if self.is_root
+            || self.reserved.load(Ordering::Relaxed)
+            || trace.reserve_parent(&self.reserved)
+        {
+            return Some(trace);
+        }
+        None
+    }
+
     #[inline]
     fn add_properties<K, V, I, F>(&mut self, properties: F)
     where
@@ -589,22 +611,29 @@ impl SpanInner {
         I: IntoIterator<Item = (K, V)>,
         F: FnOnce() -> I,
     {
-        self.raw_span
-            .properties
+        self.properties
             .extend(properties().into_iter().map(|(k, v)| (k.into(), v.into())));
     }
 
     #[inline]
     fn add_link(&mut self, link: SpanContext) {
-        self.raw_span.links.push(link);
+        self.links.push(link);
     }
 
     #[inline]
     fn capture_local_spans(&self, stack: Rc<RefCell<LocalSpanStack>>) -> LocalParentGuard {
-        let token = self.issue_collect_token();
-        let collector = LocalCollector::new(Some(token), stack);
+        let target = match self.for_children() {
+            Some(trace) => Target::Record {
+                trace: trace.clone(),
+                reserved: 0,
+            },
+            None => Target::Context,
+        };
+        let collector = LocalCollector::new(Some(self.context()), target, stack);
 
-        LocalParentGuard::new(collector, self.collect.clone())
+        LocalParentGuard {
+            inner: Some(collector),
+        }
     }
 
     #[inline]
@@ -613,45 +642,57 @@ impl SpanInner {
             return;
         }
 
-        self.collect.submit_spans(
-            SpanSet::SharedLocalSpans(local_spans),
-            self.issue_collect_token(),
-        );
-    }
-
-    #[inline]
-    pub(crate) fn issue_collect_token(&self) -> CollectToken {
-        CollectToken {
-            trace_id: self.collect_token.trace_id,
-            parent_id: self.raw_span.id,
-            collect_id: self.collect_token.collect_id,
-            is_root: false,
-            is_sampled: self.collect_token.is_sampled,
+        if let Some(trace) = self.for_children() {
+            trace.submit(self.id, SpanSet::SharedLocalSpans(local_spans), 0);
         }
     }
 
     #[inline]
-    pub(crate) fn submit_spans(self) {
-        self.collect
-            .submit_spans(SpanSet::Span(self.raw_span), self.collect_token);
+    pub(crate) fn context(&self) -> SpanContext {
+        SpanContext {
+            trace_id: self.trace_id,
+            span_id: self.id,
+            sampled: self.is_sampled,
+        }
     }
 }
 
 impl Drop for Span {
+    #[inline]
     fn drop(&mut self) {
         #[cfg(feature = "enable")]
-        if let Some(mut inner) = self.inner.take()
-            && inner.collect_token.is_sampled
+        if let Some(SpanInner {
+            id,
+            begin_instant,
+            name,
+            properties,
+            links,
+            parent_id,
+            is_root,
+            reserved,
+            trace: Some(trace),
+            ..
+        }) = self.inner.take()
         {
-            let collect_id = inner.collect_id.take();
-            let collect = inner.collect.clone();
-
-            let end_instant = Instant::now();
-            inner.raw_span.end_with(end_instant);
-            inner.submit_spans();
-
-            if let Some(collect_id) = collect_id {
-                collect.drop_collect(collect_id);
+            let raw_span = RawSpan {
+                id,
+                begin_instant,
+                name,
+                properties,
+                links,
+                parent_id: None,
+                end_instant: Instant::now(),
+                raw_kind: RawKind::Span,
+            };
+            if is_root {
+                trace.finish(parent_id, raw_span);
+            } else {
+                let charge = if reserved.into_inner() {
+                    Charge::Reserved
+                } else {
+                    Charge::Child
+                };
+                trace.push(parent_id, raw_span, charge);
             }
         }
     }
@@ -661,84 +702,39 @@ impl Drop for Span {
 #[derive(Default)]
 pub struct LocalParentGuard {
     #[cfg(feature = "enable")]
-    inner: Option<LocalParentGuardInner>,
-}
-
-struct LocalParentGuardInner {
-    collector: LocalCollector,
-    collect: GlobalCollect,
+    inner: Option<LocalCollector>,
 }
 
 impl LocalParentGuard {
     pub(crate) fn noop() -> LocalParentGuard {
-        LocalParentGuard {
-            #[cfg(feature = "enable")]
-            inner: None,
-        }
-    }
-
-    pub(crate) fn new(collector: LocalCollector, collect: GlobalCollect) -> LocalParentGuard {
-        LocalParentGuard {
-            #[cfg(feature = "enable")]
-            inner: Some(LocalParentGuardInner { collector, collect }),
-        }
+        LocalParentGuard::default()
     }
 }
 
 impl Drop for LocalParentGuard {
     fn drop(&mut self) {
         #[cfg(feature = "enable")]
-        if let Some(inner) = self.inner.take() {
-            let (spans, token) = inner.collector.collect_spans_and_token();
-            debug_assert!(token.is_some());
-            if let Some(token) = token
-                && token.is_sampled
+        if let Some(collector) = self.inner.take() {
+            let (spans, parent, target) = collector.finish();
+            if !spans.spans.is_empty()
+                && let (Some(parent), Target::Record { trace, reserved }) = (parent, target)
             {
-                inner
-                    .collect
-                    .submit_spans(SpanSet::LocalSpansInner(spans), token);
+                trace.submit(parent.span_id, SpanSet::LocalSpansInner(spans), reserved);
             }
         }
     }
 }
 
 #[cfg(test)]
-thread_local! {
-    static MOCK_COLLECT: RefCell<GlobalCollect> = RefCell::new(GlobalCollect::default());
-}
-
-#[cfg(test)]
-fn current_collect() -> GlobalCollect {
-    MOCK_COLLECT.with(|mock| mock.borrow().clone())
-}
-
-#[cfg(test)]
-fn set_mock_collect(collect: GlobalCollect) {
-    MOCK_COLLECT.with(|mock| *mock.borrow_mut() = collect);
-}
-
-#[cfg(not(test))]
-fn current_collect() -> GlobalCollect {
-    GlobalCollect
-}
-
-#[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use mockall::Sequence;
-    use mockall::predicate;
     use rand::rng;
     use rand::seq::SliceRandom;
+    use serial_test::serial;
 
     use super::*;
-    use crate::collector::ConsoleReporter;
-    use crate::collector::MockGlobalCollect;
+    use crate::collector::TestReporter;
     use crate::local::LocalSpan;
-    use crate::prelude::TraceId;
-    use crate::util::tree::tree_str_from_span_sets;
+    use crate::util::tree::tree_str_from_span_records;
 
     #[test]
     fn noop_basic() {
@@ -749,104 +745,41 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn root_collect() {
-        crate::set_reporter(ConsoleReporter, crate::collector::Config::default());
-
-        let routine = || {
+        let (reporter, spans) = TestReporter::new();
+        crate::set_reporter(reporter, crate::collector::Config::default());
+        {
             let _root = Span::root("root", SpanContext::new(TraceId(12), SpanId::default()));
-
-            fastrace::flush();
-        };
-
-        let mut mock = MockGlobalCollect::new();
-        let mut seq = Sequence::new();
-        mock.expect_start_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .return_const(42_usize);
-        mock.expect_submit_spans()
-            .times(1)
-            .in_sequence(&mut seq)
-            .with(
-                predicate::always(),
-                predicate::eq::<CollectToken>(CollectToken {
-                    trace_id: TraceId(12),
-                    parent_id: SpanId::default(),
-                    collect_id: 42,
-                    is_root: true,
-                    is_sampled: true,
-                }),
-            )
-            .return_const(());
-        mock.expect_drop_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .with(predicate::eq(42_usize))
-            .return_const(());
-
-        let mock = Arc::new(mock);
-        set_mock_collect(mock);
-
-        routine();
+        }
+        crate::flush();
+        let records = std::mem::take(&mut *spans.lock());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].trace_id, TraceId(12));
+        assert_eq!(records[0].parent_id, SpanId::default());
+        assert_eq!(records[0].name, "root");
     }
 
     #[test]
+    #[serial]
     fn root_cancel() {
-        crate::set_reporter(ConsoleReporter, crate::collector::Config::default());
-
-        let routine = || {
+        let (reporter, spans) = TestReporter::new();
+        crate::set_reporter(reporter, crate::collector::Config::default());
+        {
             let root = Span::root("root", SpanContext::random());
             root.cancel();
-
-            fastrace::flush();
-        };
-
-        let mut mock = MockGlobalCollect::new();
-        let mut seq = Sequence::new();
-        let span_sets = Arc::new(Mutex::new(Vec::new()));
-        mock.expect_start_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .return_const(42_usize);
-        mock.expect_cancel_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .with(predicate::eq(42_usize))
-            .return_const(());
-        mock.expect_submit_spans()
-            .times(1)
-            .in_sequence(&mut seq)
-            .withf(|_, collect_token| collect_token.collect_id == 42)
-            .returning({
-                let span_sets = span_sets.clone();
-                move |span_set, token| span_sets.lock().unwrap().push((span_set, token))
-            });
-        mock.expect_drop_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .with(predicate::eq(42_usize))
-            .return_const(());
-
-        let mock = Arc::new(mock);
-        set_mock_collect(mock);
-
-        routine();
-
-        let span_sets = std::mem::take(&mut *span_sets.lock().unwrap());
-        assert_eq!(
-            tree_str_from_span_sets(span_sets.as_slice()),
-            r#"
-#42
-root []
-"#
-        );
+        }
+        crate::flush();
+        let records = std::mem::take(&mut *spans.lock());
+        assert!(records.is_empty());
     }
 
     #[test]
+    #[serial]
     fn span_with_parent() {
-        crate::set_reporter(ConsoleReporter, crate::collector::Config::default());
-
-        let routine = || {
+        let (reporter, spans) = TestReporter::new();
+        crate::set_reporter(reporter, crate::collector::Config::default());
+        {
             let parent_ctx = SpanContext::random();
             let root = Span::root("root", parent_ctx);
             let child1 =
@@ -863,54 +796,21 @@ root []
                 }
             })
             .unwrap();
-
-            fastrace::flush();
-        };
-
-        let mut mock = MockGlobalCollect::new();
-        let mut seq = Sequence::new();
-        let span_sets = Arc::new(Mutex::new(Vec::new()));
-        mock.expect_start_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .return_const(42_usize);
-        mock.expect_submit_spans()
-            .times(4)
-            .in_sequence(&mut seq)
-            .withf(|_, collect_token| collect_token.collect_id == 42)
-            .returning({
-                let span_sets = span_sets.clone();
-                move |span_set, token| span_sets.lock().unwrap().push((span_set, token))
-            });
-        mock.expect_drop_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .with(predicate::eq(42_usize))
-            .return_const(());
-
-        let mock = Arc::new(mock);
-        set_mock_collect(mock);
-
-        routine();
-
-        let span_sets = std::mem::take(&mut *span_sets.lock().unwrap());
+        }
+        crate::flush();
+        let records = std::mem::take(&mut *spans.lock());
         assert_eq!(
-            tree_str_from_span_sets(span_sets.as_slice()),
-            r#"
-#42
-root []
-    child1 [("k1", "v1")]
-        grandchild []
-    child2 []
-"#
+            tree_str_from_span_records(records),
+            "\nroot []\n    child1 [(\"k1\", \"v1\")]\n        grandchild []\n    child2 []\n"
         );
     }
 
     #[test]
+    #[serial]
     fn span_push_child_spans() {
-        crate::set_reporter(ConsoleReporter, crate::collector::Config::default());
-
-        let routine = || {
+        let (reporter, spans) = TestReporter::new();
+        crate::set_reporter(reporter, crate::collector::Config::default());
+        {
             let parent_ctx = SpanContext::random();
             let parent1 = Span::root("parent1", parent_ctx);
             let parent2 = Span::root("parent2", parent_ctx);
@@ -919,7 +819,7 @@ root []
             let parent5 = Span::root("parent5", parent_ctx);
 
             let stack = Rc::new(RefCell::new(LocalSpanStack::with_capacity(16)));
-            let collector = LocalCollector::new(None, stack.clone());
+            let collector = LocalCollector::new(None, Target::Local, stack.clone());
             {
                 let _s = LocalSpan::enter_with_stack("child", stack);
             }
@@ -938,69 +838,29 @@ root []
                 }
             })
             .unwrap();
-
-            fastrace::flush();
-        };
-
-        let mut mock = MockGlobalCollect::new();
-        let mut seq = Sequence::new();
-        let span_sets = Arc::new(Mutex::new(Vec::new()));
-        mock.expect_start_collect()
-            .times(5)
-            .in_sequence(&mut seq)
-            .returning({
-                let id = Arc::new(AtomicUsize::new(1));
-                move || id.fetch_add(1, Ordering::SeqCst)
-            });
-        mock.expect_submit_spans()
-            .times(10)
-            .in_sequence(&mut seq)
-            .returning({
-                let span_sets = span_sets.clone();
-                move |span_set, token| span_sets.lock().unwrap().push((span_set, token))
-            });
-        mock.expect_drop_collect()
-            .times(5)
-            .with(predicate::in_iter([1_usize, 2, 3, 4, 5]))
-            .return_const(());
-
-        let mock = Arc::new(mock);
-        set_mock_collect(mock);
-
-        routine();
-
-        let span_sets = std::mem::take(&mut *span_sets.lock().unwrap());
-        assert_eq!(
-            tree_str_from_span_sets(span_sets.as_slice()),
-            r"
-#1
-parent1 []
-    child []
-
-#2
-parent2 []
-    child []
-
-#3
-parent3 []
-    child []
-
-#4
-parent4 []
-    child []
-
-#5
-parent5 []
-    child []
-"
-        );
+        }
+        crate::flush();
+        let records = std::mem::take(&mut *spans.lock());
+        assert_eq!(records.len(), 10);
+        for i in 1..=5 {
+            let name = format!("parent{i}");
+            let parent = records.iter().find(|span| span.name == name).unwrap();
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|s| s.parent_id == parent.span_id && s.name == "child")
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
+    #[serial]
     fn span_communicate_via_stack() {
-        crate::set_reporter(ConsoleReporter, crate::collector::Config::default());
-
-        let routine = || {
+        let (reporter, spans) = TestReporter::new();
+        crate::set_reporter(reporter, crate::collector::Config::default());
+        {
             let stack = Rc::new(RefCell::new(LocalSpanStack::with_capacity(16)));
 
             {
@@ -1014,46 +874,12 @@ parent5 []
                 }
                 let _s = LocalSpan::enter_with_stack("local", stack);
             }
-
-            fastrace::flush();
-        };
-
-        let mut mock = MockGlobalCollect::new();
-        let mut seq = Sequence::new();
-        let span_sets = Arc::new(Mutex::new(Vec::new()));
-        mock.expect_start_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .return_const(42_usize);
-        mock.expect_submit_spans()
-            .times(5)
-            .in_sequence(&mut seq)
-            .withf(|_, collect_token| collect_token.collect_id == 42)
-            .returning({
-                let span_sets = span_sets.clone();
-                move |span_set, token| span_sets.lock().unwrap().push((span_set, token))
-            });
-        mock.expect_drop_collect()
-            .times(1)
-            .in_sequence(&mut seq)
-            .with(predicate::eq(42_usize))
-            .return_const(());
-
-        let mock = Arc::new(mock);
-        set_mock_collect(mock);
-
-        routine();
-
-        let span_sets = std::mem::take(&mut *span_sets.lock().unwrap());
+        }
+        crate::flush();
+        let records = std::mem::take(&mut *spans.lock());
         assert_eq!(
-            tree_str_from_span_sets(span_sets.as_slice()),
-            r#"
-#42
-root []
-    child []
-        grandchild []
-    local []
-"#
+            tree_str_from_span_records(records),
+            "\nroot []\n    child []\n        grandchild []\n    local []\n"
         );
     }
 }

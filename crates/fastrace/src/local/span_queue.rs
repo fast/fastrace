@@ -147,6 +147,10 @@ impl SpanQueue {
         span.links.push(link);
     }
 
+    pub fn len(&self) -> usize {
+        self.span_queue.len()
+    }
+
     #[inline]
     pub fn take_queue(self) -> RawSpans {
         self.span_queue
