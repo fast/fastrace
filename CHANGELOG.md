@@ -4,6 +4,20 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.7.20
+
+### Notable Changes
+
+* Limited each root to 10,240 entries, including the root. The last three slots are reserved for root events, properties and links until the root finishes.
+* Bounded the reporter queues. If the queues fill up, producers drop whole batches.
+* Removed the hidden `util::spsc` and `util::command_bus` modules.
+
+### Bug Fixes
+
+* Fixed races when a root finishes or is canceled on another thread.
+* Preserved events, properties and links from the final poll of a future, stream or sink.
+* Skipped lazy property callbacks for unsampled spans.
+
 ## v0.7.19
 
 * Upgrade `syn` to 3.
