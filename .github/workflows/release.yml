@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags: ['fastrace-v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref_name }}
+
+env:
+  CRATES: fastrace-macro fastrace fastrace-futures
+
+jobs:
+  package:
+    if: github.repository == 'fast/fastrace' && github.event.created
+    runs-on: ubuntu-24.04
+    outputs:
+      checksums: ${{ toJSON(steps.package.outputs) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release tag and packages
+        id: package
+        shell: bash
+        run: |
+          git merge-base --is-ancestor HEAD origin/main
+          version=${GITHUB_REF_NAME#fastrace-v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "## v$version" CHANGELOG.md
+
+          packages=()
+          for crate in $CRATES; do
+            packages+=("--package=$crate@$version")
+          done
+          cargo package --locked "${packages[@]}"
+
+          for crate in $CRATES; do
+            checksum=$(sha256sum "target/package/$crate-$version.crate")
+            echo "$crate=${checksum%% *}" >> "$GITHUB_OUTPUT"
+          done
+
+  checks:
+    needs: package
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [package, checks]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check published versions
+        id: registry
+        shell: bash
+        env:
+          CHECKSUMS: ${{ needs.package.outputs.checksums }}
+        run: |
+          version=${GITHUB_REF_NAME#fastrace-v}
+          pending=()
+          for crate in $CRATES; do
+            checksum=$(jq -er --arg crate "$crate" '.[$crate]' <<< "$CHECKSUMS")
+            published=$(curl -fsS --retry 3 "https://index.crates.io/fa/st/$crate" |
+              jq -r --arg v "$version" 'select(.vers == $v) | if .yanked then error("yanked version") else .cksum end')
+            if [[ -z "$published" ]]; then
+              pending+=("--package=$crate@$version")
+            elif [[ "$published" != "$checksum" ]]; then
+              echo "::error::$crate $version differs from the published crate."
+              exit 1
+            fi
+          done
+          echo "pending=${pending[*]}" >> "$GITHUB_OUTPUT"
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+        id: auth
+        if: steps.registry.outputs.pending != ''
+      - name: Publish to crates.io
+        if: steps.registry.outputs.pending != ''
+        shell: bash
+        env:
+          PENDING: ${{ steps.registry.outputs.pending }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          read -ra packages <<< "$PENDING"
+          cargo publish --registry crates-io --locked --no-verify "${packages[@]}"
