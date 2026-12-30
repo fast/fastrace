@@ -7,68 +7,48 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.ref_name }}
-  cancel-in-progress: false
+concurrency: release-${{ github.ref_name }}
 
 env:
-  RUSTUP_TOOLCHAIN: stable
+  CRATES: fastrace-macro fastrace fastrace-futures
 
 jobs:
-  build:
+  package:
     if: github.repository == 'fast/fastrace' && github.event.created
     runs-on: ubuntu-24.04
     outputs:
-      packages: ${{ steps.package.outputs.packages }}
+      checksums: ${{ toJSON(steps.package.outputs) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify release tag
-        shell: bash
-        run: |
-          if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::The tagged commit must be on main."
-            exit 1
-          fi
-          if [[ ! "$GITHUB_REF_NAME" =~ ^fastrace-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Expected fastrace-vX.Y.Z."
-            exit 1
-          fi
-          version=${GITHUB_REF_NAME#fastrace-v}
-          if ! grep -Fxq "## v$version" CHANGELOG.md; then
-            echo "::error::Missing changelog entry for v$version."
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-      - run: rustup toolchain install stable --profile minimal --no-self-update
-      - name: Package and verify the release
+      - name: Verify release tag and packages
         id: package
         shell: bash
         run: |
-          crates=(fastrace-macro fastrace fastrace-futures)
+          git merge-base --is-ancestor HEAD origin/main
+          version=${GITHUB_REF_NAME#fastrace-v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -Fx "## v$version" CHANGELOG.md
+
           packages=()
-          for crate in "${crates[@]}"; do
-            packages+=("--package=$crate@$VERSION")
+          for crate in $CRATES; do
+            packages+=("--package=$crate@$version")
           done
           cargo package --locked "${packages[@]}"
 
-          {
-            echo 'packages<<EOF'
-            for crate in "${crates[@]}"; do
-              checksum=$(sha256sum "target/package/$crate-$VERSION.crate")
-              echo "$crate $VERSION ${checksum%% *}"
-            done
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
+          for crate in $CRATES; do
+            checksum=$(sha256sum "target/package/$crate-$version.crate")
+            echo "$crate=${checksum%% *}" >> "$GITHUB_OUTPUT"
+          done
 
   checks:
-    needs: build
+    needs: package
     uses: ./.github/workflows/ci.yml
 
   publish:
-    needs: [build, checks]
+    needs: [package, checks]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -78,16 +58,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Check published versions
         id: registry
         shell: bash
         env:
-          PACKAGES: ${{ needs.build.outputs.packages }}
+          CHECKSUMS: ${{ needs.package.outputs.checksums }}
         run: |
+          version=${GITHUB_REF_NAME#fastrace-v}
           pending=()
-          while read -r crate version checksum; do
-            test -n "$checksum"
+          for crate in $CRATES; do
+            checksum=$(jq -er --arg crate "$crate" '.[$crate]' <<< "$CHECKSUMS")
             published=$(curl -fsS --retry 3 "https://index.crates.io/fa/st/$crate" |
               jq -r --arg v "$version" 'select(.vers == $v) | if .yanked then error("yanked version") else .cksum end')
             if [[ -z "$published" ]]; then
@@ -96,7 +76,7 @@ jobs:
               echo "::error::$crate $version differs from the published crate."
               exit 1
             fi
-          done <<< "$PACKAGES"
+          done
           echo "pending=${pending[*]}" >> "$GITHUB_OUTPUT"
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
         id: auth
